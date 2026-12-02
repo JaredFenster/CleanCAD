@@ -69,6 +69,7 @@ jobs:
         with:
           path: .ci/vcpkg-cache
           key: vcpkg-release-${{ matrix.os }}-${{ matrix.triplet }}-qt6113-${{ hashFiles('vcpkg.json', 'packaging/triplets/*.cmake') }}
+          restore-keys: vcpkg-release-${{ matrix.os }}-${{ matrix.triplet }}-qt6113-
       - name: Bootstrap dependencies and configure
         id: configure
         shell: pwsh

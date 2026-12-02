@@ -1,6 +1,6 @@
 {
   "name": "cleancad",
-  "version-string": "0.0.1",
+  "version-string": "1.0.0",
   "description": "Fast, stable, GPU-first parametric CAD",
   "builtin-baseline": "af839a44c17a927468f35c7a65e200aeba337da4",
   "dependencies": [
