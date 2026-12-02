@@ -1,0 +1,20 @@
+/build/
+/out/
+/vcpkg_installed/
+.vs/
+.vscode/
+.idea/
+cmake-build-*/
+*.user
+CMakeUserPresets.json
+__pycache__/
+.pytest_cache/
+/integrations/mcp/*.egg-info/
+*.log
+.claude/settings.local.json
+
+# Agents' worktrees
+.claude/worktrees/
+
+# UI tests write screenshots into the working directory: never at the top level of the repo.
+/*.png

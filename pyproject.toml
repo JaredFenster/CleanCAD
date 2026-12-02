@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cleancad-mcp"
+version = "1.0.0"
+description = "Local MCP tools for the CleanCAD desktop application"
+readme = "docs/mcp.md"
+requires-python = ">=3.11"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{name = "Jared Fenster"}]
+dependencies = ["mcp>=2.3,<3"]
+
+[project.scripts]
+cleancad-mcp = "cleancad_mcp.server:main"
+
+[tool.setuptools.packages.find]
+where = ["integrations/mcp"]
+include = ["cleancad_mcp*"]

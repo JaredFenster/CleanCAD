@@ -1,0 +1,3 @@
+Qt 6.11.3 license texts from https://github.com/qt/qtbase/tree/v6.11.3/LICENSES
+Qt runtime modules are dynamically linked. Component copyright and third-party details are retained in the bundled SDK SBOM files.
+Corresponding Qt sources: https://download.qt.io/archive/qt/6.11/6.11.3/single/

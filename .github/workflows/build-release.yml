@@ -1,0 +1,158 @@
+name: Tested desktop downloads
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: desktop-${{ github.ref }}
+  # Frequent agent pushes must not repeatedly discard the first dependency build.
+  # Finish the active run; GitHub retains only the newest pending revision.
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            qt: win64_msvc2022_64
+            triplet: x64-windows
+            platform: windows-x86_64
+          - os: ubuntu-24.04
+            qt: linux_gcc_64
+            triplet: x64-linux
+            platform: linux-x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    env:
+      VCPKG_DEFAULT_TRIPLET: ${{ matrix.triplet }}
+      VCPKG_MAX_CONCURRENCY: 4
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/.ci/vcpkg-cache,readwrite
+      QT_QPA_PLATFORM: offscreen
+      LIBGL_ALWAYS_SOFTWARE: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+      - name: Linux build and headless display dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ninja-build patchelf xvfb libgl1-mesa-dev libglu1-mesa-dev libegl1-mesa-dev libvulkan-dev mesa-vulkan-drivers libxkbcommon-x11-0 libxcb-cursor0 libxrandr-dev libxi-dev libxmu-dev libxinerama-dev autoconf autoconf-archive automake libtool
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.11.3'
+          arch: ${{ matrix.qt }}
+          modules: qtshadertools
+          setup-python: false
+          # Released aqt 3.3 does not understand Qt 6.11's per-compiler Windows repositories.
+          aqtsource: git+https://github.com/miurahr/aqtinstall.git@5a49f2b391ae8ee1d3c0dd87f8b33c1d49a4deb7
+          cache: true
+      - uses: actions/checkout@v7
+        with:
+          repository: microsoft/vcpkg
+          ref: af839a44c17a927468f35c7a65e200aeba337da4
+          path: .ci/vcpkg
+      - uses: actions/cache@v5
+        id: dependencies
+        with:
+          path: .ci/vcpkg-cache
+          key: vcpkg-release-${{ matrix.os }}-${{ matrix.triplet }}-qt6113-${{ hashFiles('vcpkg.json', 'packaging/triplets/*.cmake') }}
+      - name: Bootstrap dependencies and configure
+        id: configure
+        shell: pwsh
+        run: |
+          python -m pip install nanobind numpy pytest ninja truststore
+          New-Item -ItemType Directory -Force .ci/vcpkg-cache | Out-Null
+          if ($IsWindows) { & ./.ci/vcpkg/bootstrap-vcpkg.bat -disableMetrics }
+          else { & bash ./.ci/vcpkg/bootstrap-vcpkg.sh -disableMetrics }
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $python = (Get-Command python).Source
+          cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=$PWD/.ci/vcpkg/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_OVERLAY_TRIPLETS=$PWD/packaging/triplets" "-DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }}" "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR" "-DCC_PYTHON=$python"
+          exit $LASTEXITCODE
+      - uses: actions/cache/save@v5
+        if: steps.dependencies.outputs.cache-hit != 'true'
+        with:
+          path: .ci/vcpkg-cache
+          key: vcpkg-release-${{ matrix.os }}-${{ matrix.triplet }}-qt6113-${{ hashFiles('vcpkg.json', 'packaging/triplets/*.cmake') }}
+      - name: Build
+        run: cmake --build build/release --parallel 4
+      - name: MCP protocol and app integration
+        shell: pwsh
+        run: |
+          python -m venv build/mcp-env
+          $mcpPython = if ($IsWindows) { "build/mcp-env/Scripts/python.exe" } else { "build/mcp-env/bin/python" }
+          & $mcpPython -m pip install . pytest
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:CLEANCAD_MCP_TEST_BUILD = "$PWD/build/release"
+          New-Item -ItemType Directory -Force build/validation | Out-Null
+          & $mcpPython -m pytest -q tests/mcp tests/test_automation.py tests/test_public_export.py --basetemp build/validation/mcp-state --junitxml build/validation/mcp.xml
+          exit $LASTEXITCODE
+      - name: Native tests
+        run: python scripts/test.py --build-dir build/release --kind cpp --output build/validation/native --timeout 180
+      - name: Test runner contracts
+        run: python -m unittest discover -s tests -p test_runner.py
+      - name: Logitech input protocol checks
+        run: python -m unittest discover -s tests -p test_spacemouse_logitech.py
+      - name: Python and headless UI checks
+        run: python scripts/test.py --build-dir build/release --tests test_app_updater test_release_updates test_joint_lock test_assembly_files test_agent_markup_restart test_projected_curve test_engineering_tools test_pierce test_guided_loft test_curve_controls test_surface_appearance test_weldment_mold test_loft_network test_surface_identity app_update_ui keybindings_ui assembly_browser_ui cut_preview_ui sketch_orientation_ui spacemouse_ui agent_markup_ui workspace_docking_ui workspace_agents_ui projected_curve_ui engineering_tools_ui pierce_ui curve_controls_ui loft_chains_ui selection_boxes_ui surface_appearance_ui surface_identity_ui weldment_ui automation_ui activity_ui --output build/validation/desktop --timeout 180
+      - name: Package and verify portable runtime
+        run: python scripts/package_release.py --build build/release --output build/downloads --revision ${{ github.sha }}
+      - name: Linux Vulkan screenshots and graphics restart
+        if: runner.os == 'Linux'
+        run: python scripts/test.py --build-dir build/release --tests graphics_reset_ui cut_preview_ui --api vulkan --output build/validation/vulkan --timeout 180
+      - name: Relocated headless UI and dependency check
+        run: python scripts/verify_release.py --archive build/downloads/CleanCAD-${{ matrix.platform }}.zip --output build/relocated --revision ${{ github.sha }}
+      - name: Linux startup without a Vulkan driver
+        if: runner.os == 'Linux'
+        run: python scripts/verify_release.py --archive build/downloads/CleanCAD-${{ matrix.platform }}.zip --output build/relocated-no-vulkan --revision ${{ github.sha }} --without-vulkan
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: |
+            build/downloads/*.zip
+            build/downloads/*.json
+          compression-level: 0
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: validation-${{ matrix.platform }}
+          path: |
+            build/validation
+            build/relocated/validation.json
+            build/relocated/output.log
+            build/relocated-no-vulkan/validation.json
+            build/relocated-no-vulkan/output.log
+            build/release/vcpkg-manifest-install.log
+            .ci/vcpkg/buildtrees/*/*.log
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: desktop-*
+          path: downloads
+          merge-multiple: true
+      - name: Publish both tested platforms together
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="build-${GITHUB_SHA}"
+          title="$(git log -1 --format=%s "$GITHUB_SHA")"
+          gh release create "$tag" downloads/*.zip downloads/*.json --target "$GITHUB_SHA" --title "CleanCAD - $title" --notes "Tested Windows x64 and Ubuntu 24.04 x64 downloads. Extract the archive and run CleanCAD; Python and runtime libraries are included. See docs/updating.md for verification and recovery." --latest

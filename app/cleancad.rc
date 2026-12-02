@@ -1,0 +1,2 @@
+// The .exe's icon (Explorer, shortcuts, Alt+Tab before the window's up): the logo, app/logo (scripts/make_logo.py).
+IDI_ICON1 ICON "logo/cleancad.ico"

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Runs code in the Windows CleanCAD from WSL (see py/cleancad_bridge.py).
+#   scripts/cleancad-bridge -c 'import cleancad as cc; print(cc.app.design())'
+# -E isolates this standalone client from inherited Python startup configuration.
+# The bridge is the standard library alone: CC_BRIDGE_PYTHON, else the dev venv, else python3 (said, once, on stderr).
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+py="${CC_BRIDGE_PYTHON:-}"
+if [ -z "$py" ]; then
+  if [ -x "$HOME/dev/cleancad-py/bin/python" ]; then
+    py="$HOME/dev/cleancad-py/bin/python"
+  else
+    py="$(command -v python3 || true)"
+    if [ -z "$py" ]; then
+      echo "cleancad-bridge: no Python: no $HOME/dev/cleancad-py and no python3 on PATH (set CC_BRIDGE_PYTHON)" >&2
+      exit 127
+    fi
+    echo "cleancad-bridge: $HOME/dev/cleancad-py isn't there: using $py (set CC_BRIDGE_PYTHON to choose)" >&2
+  fi
+fi
+exec "$py" -E "$here/../py/cleancad_bridge.py" "$@"
