@@ -8,6 +8,24 @@
 #include <TopoDS.hxx>
 #include <cmath>
 
+TEST_CASE("retained native UVs and legacy cached meshes map the same surfaces", "[appearance]")
+{
+    for (const auto& shape : {BRepPrimAPI_MakeCylinder(20, 40).Shape(), BRepPrimAPI_MakeTorus(20, 5).Shape()}) {
+        cc::doc::Body body; body.id = "mapped"; body.shape = shape;
+        const auto mesh = cc::kernel::tessellateCopy(body.shape, {});
+        REQUIRE(mesh.surfaceUV.size() == mesh.vertices.size());
+        auto legacy = mesh; legacy.surfaceUV.clear();
+        for (const auto& face : mesh.faces) {
+            const cc::doc::Json finish{{"pattern", "carbon_fiber"}, {"scale", {12., 12.}}};
+            const auto native = cc::doc::appearanceTriangles(body, mesh, face.topoIndex, finish);
+            const auto projected = cc::doc::appearanceTriangles(body, legacy, face.topoIndex, finish);
+            REQUIRE(native.vertices.size() == projected.vertices.size());
+            for (size_t i = 0; i < native.vertices.size(); ++i)
+                CHECK(native.vertices[i] == Catch::Approx(projected.vertices[i]).margin(.00001));
+        }
+    }
+}
+
 TEST_CASE("surface decals use cylinder arc length instead of folded tangent projection", "[appearance]")
 {
     cc::doc::Body body;

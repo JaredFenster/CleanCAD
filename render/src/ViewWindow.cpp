@@ -442,6 +442,8 @@ void ViewWindow::releaseGpu()
     m_textSrb.reset();
     m_textAtlas.reset();
     m_textSampler.reset();
+    m_imageSampler.reset();
+    m_repeatImageSampler.reset();
     m_textVbuf.reset();
     m_atlasDirty = !m_atlasImage.isNull();
     for (auto& [id, h] : m_huds) {
@@ -778,6 +780,8 @@ QImage ViewWindow::grabFramebuffer(const CaptureOptions& options, bool settle)
     }
     if (settle && m_refineEnabled)
         waitForRefinements(5000);
+    if (settle)
+        emit capturePreparing();
     if ((!m_grabRt || m_grabSize != size) && !createGrabTarget(size)) {
         spdlog::warn("grab: no offscreen target compatible with the view");
         return {};
@@ -874,9 +878,10 @@ void ViewWindow::mirrorPresentation(const ViewWindow& source)
             it = source.m_images.count(it->first) ? std::next(it) : m_images.erase(it);
         for (const auto& [id, image] : source.m_images) {
             auto& target = m_images[id];
-            if (target.item.imageKey != image.item.imageKey || target.item.image.isNull())
+            if (target.item.imageKey != image.item.imageKey || target.item.repeat != image.item.repeat || target.item.image.isNull())
                 target.dirty = true;
-            target.geometryDirty = target.geometryDirty || target.item.vertices != image.item.vertices || target.item.normals != image.item.normals;
+            target.geometryDirty = target.geometryDirty || target.item.geometry != image.item.geometry ||
+                (!image.item.geometry && (target.item.vertices != image.item.vertices || target.item.normals != image.item.normals));
             target.item = image.item;
         }
         m_mirroredImages = source.m_imageRevision;
@@ -1523,6 +1528,12 @@ void ViewWindow::createPipelines()
     m_textSampler.reset(m_rhi->newSampler(QRhiSampler::Linear, QRhiSampler::Linear, QRhiSampler::None,
                                           QRhiSampler::ClampToEdge, QRhiSampler::ClampToEdge));
     m_textSampler->create();
+    m_imageSampler.reset(m_rhi->newSampler(QRhiSampler::Linear, QRhiSampler::Linear, QRhiSampler::Linear,
+                                          QRhiSampler::ClampToEdge, QRhiSampler::ClampToEdge));
+    m_imageSampler->create();
+    m_repeatImageSampler.reset(m_rhi->newSampler(QRhiSampler::Linear, QRhiSampler::Linear, QRhiSampler::Linear,
+                                                QRhiSampler::Repeat, QRhiSampler::Repeat));
+    m_repeatImageSampler->create();
     if (!m_textAtlas) {
         m_textAtlas.reset(m_rhi->newTexture(QRhiTexture::RGBA8, QSize(4, 4)));
         m_textAtlas->create();
@@ -3205,13 +3216,14 @@ void ViewWindow::recordFrame(QRhiCommandBuffer* cb, QRhiRenderTarget* rt, QRhiRe
     };
     if (m_imagePipeline) for (auto& [id, g] : m_images) {
         g.count = 0;
-        if (g.item.image.isNull() || g.item.vertices.empty() || (!drawFaces && !g.item.object.empty()) || (g.item.surface && m_analysis.mode)) continue;
+        if (g.item.image.isNull() || g.item.vertexData().empty() || (!drawFaces && !g.item.object.empty()) || (g.item.surface && m_analysis.mode)) continue;
         QMatrix4x4 placement;
         float opacity = g.item.opacity;
         if (!g.item.object.empty()) {
             int index = m_scene.indexOf(g.item.object);
             if (index < 0) continue;
             const auto& object = m_scene.objects()[size_t(index)];
+            if (g.item.sourceMesh && g.item.sourceMesh != object.mesh) continue;
             if (!object.visible || !object.shownBy.empty() || object.opacity <= 0) continue;
             placement = object.transform;
             opacity *= object.opacity;
@@ -3223,20 +3235,23 @@ void ViewWindow::recordFrame(QRhiCommandBuffer* cb, QRhiRenderTarget* rt, QRhiRe
         }
         if (g.dirty || !g.tex) {
             if (!g.tex || g.tex->pixelSize() != g.item.image.size()) {
-                g.tex.reset(m_rhi->newTexture(QRhiTexture::RGBA8, g.item.image.size())); g.tex->create();
+                g.tex.reset(m_rhi->newTexture(QRhiTexture::RGBA8, g.item.image.size(), 1,
+                    QRhiTexture::MipMapped | QRhiTexture::UsedWithGenerateMips)); g.tex->create();
             }
             rub->uploadTexture(g.tex.get(), g.item.image.convertToFormat(QImage::Format_RGBA8888_Premultiplied));
+            rub->generateMips(g.tex.get());
             g.srb.reset(m_rhi->newShaderResourceBindings());
-            g.srb->setBindings({QRhiShaderResourceBinding::sampledTexture(0, QRhiShaderResourceBinding::FragmentStage, g.tex.get(), m_textSampler.get()),
+            g.srb->setBindings({QRhiShaderResourceBinding::sampledTexture(0, QRhiShaderResourceBinding::FragmentStage, g.tex.get(),
+                                   g.item.repeat ? m_repeatImageSampler.get() : m_imageSampler.get()),
                                QRhiShaderResourceBinding::uniformBuffer(1, QRhiShaderResourceBinding::VertexStage, g.uniforms.get())});
             g.srb->create(); g.dirty = false;
         }
-        g.count = int(g.item.vertices.size() / 5);
+        g.count = int(g.item.vertexData().size() / 5);
         if (g.geometryDirty || !g.vertices) {
             std::vector<float> vertices; vertices.reserve(size_t(g.count) * 8);
             for (int k = 0; k < g.count; ++k) {
-                const auto* p = g.item.vertices.data() + k * 5;
-                const float* n = size_t(k*3+2) < g.item.normals.size() ? g.item.normals.data() + k*3 : nullptr;
+                const auto* p = g.item.vertexData().data() + k * 5;
+                const float* n = size_t(k*3+2) < g.item.normalData().size() ? g.item.normalData().data() + k*3 : nullptr;
                 vertices.insert(vertices.end(), {p[0], p[1], p[2], p[3], p[4], n ? n[0] : 0.f, n ? n[1] : 0.f, n ? n[2] : 1.f});
             }
             g.vertices.reset(m_rhi->newBuffer(QRhiBuffer::Immutable, QRhiBuffer::VertexBuffer, quint32(vertices.size() * sizeof(float))));
@@ -3248,7 +3263,7 @@ void ViewWindow::recordFrame(QRhiCommandBuffer* cb, QRhiRenderTarget* rt, QRhiRe
         std::memcpy(uniform.view, view.constData(), 64);
         std::memcpy(uniform.model, placement.constData(), 64);
         uniform.style[0] = g.item.roughness; uniform.style[1] = g.item.metallic;
-        uniform.style[2] = g.item.normals.empty() ? 0.f : 1.f; uniform.style[3] = g.item.repeat ? 1.f : 0.f;
+        uniform.style[2] = g.item.normalData().empty() ? 0.f : 1.f; uniform.style[3] = g.item.repeat ? 1.f : 0.f;
         uniform.params[0] = opacity; uniform.params[1] = m_camera.projection() == Camera::Projection::Orthographic ? 1.f : 0.f;
         uniform.params[2] = .000002f;
         rub->updateDynamicBuffer(g.uniforms.get(), 0, sizeof(uniform), &uniform);
@@ -5207,9 +5222,10 @@ void ViewWindow::setImages(std::vector<ModelImage> images)
     for (ModelImage& item : images) {
         present.insert(item.id);
         GpuImage& g = m_images[item.id];
-        if (g.item.imageKey != item.imageKey || g.item.image.isNull())
+        if (g.item.imageKey != item.imageKey || g.item.repeat != item.repeat || g.item.image.isNull())
             g.dirty = true;
-        g.geometryDirty = g.geometryDirty || g.item.vertices != item.vertices || g.item.normals != item.normals;
+        g.geometryDirty = g.geometryDirty || (g.item.geometry != item.geometry) ||
+            (!item.geometry && (g.item.vertices != item.vertices || g.item.normals != item.normals));
         g.item = std::move(item);
     }
     for (auto it = m_images.begin(); it != m_images.end();)
@@ -5225,9 +5241,10 @@ void ViewWindow::setToolImages(std::vector<ModelImage> images)
         item.id = "tool:" + item.id;
         present.insert(item.id);
         GpuImage& g = m_images[item.id];
-        if (g.item.imageKey != item.imageKey || g.item.image.isNull())
+        if (g.item.imageKey != item.imageKey || g.item.repeat != item.repeat || g.item.image.isNull())
             g.dirty = true;
-        g.geometryDirty = g.geometryDirty || g.item.vertices != item.vertices || g.item.normals != item.normals;
+        g.geometryDirty = g.geometryDirty || (g.item.geometry != item.geometry) ||
+            (!item.geometry && (g.item.vertices != item.vertices || g.item.normals != item.normals));
         g.item = std::move(item);
     }
     for (auto it = m_images.begin(); it != m_images.end();)

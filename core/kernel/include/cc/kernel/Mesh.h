@@ -29,6 +29,10 @@ struct MeshData {
     };
 
     std::vector<Vertex> vertices;
+    // Native face parameters from OCCT, parallel to vertices. NaN marks mesh-only
+    // nodes. Keeping these avoids numerically projecting every shaded triangle
+    // back onto a spline surface when textures or close-up meshes are displayed.
+    std::vector<std::array<double, 2>> surfaceUV;
     std::vector<uint32_t> indices;       // triangle list, counter-clockwise = outward
     std::vector<FaceRange> faces;
     std::vector<float> edgeLines;        // xyz pairs: line-list segments of the visible B-rep edges

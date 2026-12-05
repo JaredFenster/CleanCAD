@@ -20,6 +20,7 @@
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace cc::doc {
 namespace {
@@ -41,6 +42,7 @@ struct Chart {
     double u0 = 0, u1 = 1, v0 = 0, v1 = 1, su = 1, sv = 1, period = 0, vPeriod = 0;
     gp_Pnt origin;
     gp_Vec du, dv;
+    mutable std::unordered_map<uint32_t, gp_Pnt2d> projected;
     explicit Chart(const Body& body, int topo) {
         const auto topology = body.topology();
         require(topo >= 0 && topo < topology->faces.Extent(), "appearance face no longer exists");
@@ -59,8 +61,20 @@ struct Chart {
     std::array<gp_Pnt2d, 3> triangle(const cc::kernel::MeshData& mesh, uint32_t first) const {
         std::array<gp_Pnt2d, 3> uv;
         for (int k = 0; k < 3; ++k) {
-            const auto& p = mesh.vertices[mesh.indices[first + k]];
-            uv[k] = analysis->ValueOfUV(gp_Pnt(p.px, p.py, p.pz), 1e-5);
+            const auto index = mesh.indices[first + k];
+            if (mesh.surfaceUV.size() == mesh.vertices.size() &&
+                std::isfinite(mesh.surfaceUV[index][0]) && std::isfinite(mesh.surfaceUV[index][1])) {
+                uv[k] = gp_Pnt2d(mesh.surfaceUV[index][0], mesh.surfaceUV[index][1]);
+            } else {
+                // Legacy cached meshes have no UVs. Project each distinct node
+                // once, not once for every incident triangle corner.
+                auto [it, fresh] = projected.try_emplace(index);
+                if (fresh) {
+                    const auto& p = mesh.vertices[index];
+                    it->second = analysis->ValueOfUV(gp_Pnt(p.px, p.py, p.pz), 1e-5);
+                }
+                uv[k] = it->second;
+            }
         }
         const auto unwrap = [&](int axis, double first, double last, double cycle) {
             if (cycle <= 0) return;
@@ -246,7 +260,8 @@ SurfaceTriangles decalTriangles(const Body& body, const cc::kernel::MeshData& me
     const double centerV = (c.v0 + c.v1) * .5 + shift.Dot(c.dv) / (c.sv * c.sv);
     for (const auto& f : mesh.faces) if (int(f.topoIndex) == face)
         for (uint32_t i = f.firstIndex; i + 2 < f.firstIndex + f.indexCount; i += 3) {
-            auto uv = c.triangle(mesh, i);
+            // Planar decals only need XYZ projection; no inverse surface solve.
+            auto uv = wrap ? c.triangle(mesh, i) : std::array<gp_Pnt2d, 3>{};
             if (wrap && c.period > 0) {
                 double mid = (uv[0].X() + uv[1].X() + uv[2].X()) / 3;
                 double shiftU = std::round((centerU - mid) / c.period) * c.period;

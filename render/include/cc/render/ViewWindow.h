@@ -308,6 +308,7 @@ public:
 
 signals:
     void meshesRefined(); // UV attachments must use the same surface triangles
+    void capturePreparing(); // after mesh refinement, before the offscreen frame
     void statsChanged(const cc::render::FrameStats& stats);
     void benchmarkFinished(double avgFrameMs, double worstFrameMs, double avgCpuMs);
     void firstFrameRendered();
@@ -582,6 +583,7 @@ private:
     bool m_atlasDirty = false;
     std::unique_ptr<QRhiTexture> m_textAtlas;
     std::unique_ptr<QRhiSampler> m_textSampler;
+    std::unique_ptr<QRhiSampler> m_imageSampler, m_repeatImageSampler;
     std::unique_ptr<QRhiShaderResourceBindings> m_textSrb;
     struct Hud {
         QImage image;

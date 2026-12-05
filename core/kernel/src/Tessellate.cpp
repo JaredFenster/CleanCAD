@@ -45,6 +45,11 @@ void MeshData::append(const MeshData& other, float dx, float dy, float dz)
 {
     const auto base = static_cast<uint32_t>(vertices.size());
     const auto indexBase = static_cast<uint32_t>(indices.size());
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    if (surfaceUV.size() != vertices.size()) surfaceUV.resize(vertices.size(), {nan, nan});
+    if (other.surfaceUV.size() == other.vertices.size())
+        surfaceUV.insert(surfaceUV.end(), other.surfaceUV.begin(), other.surfaceUV.end());
+    else surfaceUV.resize(vertices.size() + other.vertices.size(), {nan, nan});
     vertices.reserve(vertices.size() + other.vertices.size());
     for (Vertex v : other.vertices) {
         v.px += dx; v.py += dy; v.pz += dz;
@@ -596,6 +601,9 @@ MeshData tessellate(const TopoDS_Shape& shape, const TessellationParams& params)
                 n.Reverse();
             mesh.vertices.push_back({static_cast<float>(p.X()), static_cast<float>(p.Y()), static_cast<float>(p.Z()),
                                      static_cast<float>(n.X()), static_cast<float>(n.Y()), static_cast<float>(n.Z())});
+            const double nan = std::numeric_limits<double>::quiet_NaN();
+            const gp_Pnt2d uv = tri->HasUVNodes() ? tri->UVNode(i) : gp_Pnt2d(nan, nan);
+            mesh.surfaceUV.push_back({uv.X(), uv.Y()});
         }
 
         const auto firstIndex = static_cast<uint32_t>(mesh.indices.size());
@@ -723,7 +731,7 @@ MeshData tessellateCopy(const TopoDS_Shape& shape, const TessellationParams& par
 namespace {
 
 constexpr uint32_t kMeshMagic = 0x4d434343;   // "CCCM"
-constexpr uint32_t kMeshVersion = 6;   // 6: preserve tangent fillet boundaries (also invalidates mesh packs)
+constexpr uint32_t kMeshVersion = 7;   // 7: native surface UVs; v6 caches remain readable
 
 template <typename T>
 void put(std::vector<char>& out, const T& v)
@@ -784,6 +792,7 @@ std::vector<char> serialize(const MeshData& m)
     putVec(out, m.edges);
     putVec(out, m.silhouettes);
     putVec(out, m.silClusters);
+    putVec(out, m.surfaceUV);
     return out;
 }
 
@@ -791,12 +800,14 @@ bool deserialize(const char* data, size_t size, MeshData& m)
 {
     Reader r{data, data + size};
     uint32_t magic = 0, version = 0;
-    if (!r.get(magic) || magic != kMeshMagic || !r.get(version) || version != kMeshVersion)
+    if (!r.get(magic) || magic != kMeshMagic || !r.get(version) || (version != 6 && version != kMeshVersion))
         return false;
     MeshData out;
     if (!r.get(out.deflection) || !r.get(out.boundsMin) || !r.get(out.boundsMax) || !r.getVec(out.vertices) ||
         !r.getVec(out.indices) || !r.getVec(out.faces) || !r.getVec(out.edgeLines) || !r.getVec(out.edges) ||
         !r.getVec(out.silhouettes) || !r.getVec(out.silClusters))
+        return false;
+    if (version >= 7 && (!r.getVec(out.surfaceUV) || (!out.surfaceUV.empty() && out.surfaceUV.size() != out.vertices.size())))
         return false;
     for (const auto& c : out.silClusters)
         if (uint64_t(c.first) + c.count > out.silhouetteCount())

@@ -10,9 +10,9 @@ layout(std140, binding = 1) uniform Image {
     vec4 style;  // roughness, metallic, lit, repeat
     vec4 params; // opacity, orthographic, depth bias, unused
 } image;
-layout(location = 0) out vec3 vUvOpacity;
-layout(location = 1) out vec3 vNormal;
-layout(location = 2) out vec3 vViewPos;
+layout(location = 0) centroid out vec3 vUvOpacity;
+layout(location = 1) centroid out vec3 vNormal;
+layout(location = 2) centroid out vec3 vViewPos;
 layout(location = 3) out vec4 vStyle;
 void main()
 {

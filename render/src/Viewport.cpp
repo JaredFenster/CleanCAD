@@ -49,6 +49,10 @@ void Viewport::setMultipleViews(bool on)
         const char* views[] = {"iso", "top", "front", "right"};
         for (int i = 1; i < 4; ++i) {
             auto* window = new ViewWindow(m_window->api(), nullptr, m_window->sharedScene());
+            connect(window, &ViewWindow::capturePreparing, this, [this, window] {
+                emit m_window->capturePreparing();
+                window->mirrorPresentation(*m_window);
+            });
             auto* container = QWidget::createWindowContainer(window, this);
             container->setMinimumSize(64, 64);
             container->setFocusPolicy(Qt::StrongFocus);

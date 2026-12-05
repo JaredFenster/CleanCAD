@@ -801,6 +801,7 @@ int main(int argc, char** argv)
         settle();
         if (width < 0) {   // the whole window (dialogs, browser, timeline), the view in it
             window.scriptWindow()->refreshNow(false);
+            window.scriptWindow()->finishPictures();
             QPixmap all = window.scriptWindow()->grabWorkspace();
             if (!all.save(QString::fromStdString(path)))
                 throw std::runtime_error("screenshot failed: " + path);

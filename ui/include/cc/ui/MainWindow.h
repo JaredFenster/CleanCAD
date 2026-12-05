@@ -54,6 +54,7 @@ struct CleanCADHost;
 namespace cc::ui {
 class AgentMarkupStore;
 class AgentMarkupDialog;
+struct PictureState;
 
 class SketchEditor;
 class FeatureCommand;
@@ -116,6 +117,9 @@ public:
     ~MainWindow() override;
 
     cc::render::Viewport* viewport() const { return m_viewport; }
+    bool picturesPending() const;
+    nlohmann::json pictureStats() const;
+    void finishPictures();
 
     // The design shown in the window. Showing a document starts its crash journal.
     std::shared_ptr<cc::doc::Document> document() const { return m_doc; }
@@ -309,7 +313,8 @@ private:
     bool setFeatureImage(const QString& path);
     // Canvases and decals of a result, to the view.
     void updatePictures(const cc::doc::RegenResultPtr& r);
-    std::map<std::string, std::pair<size_t, QImage>> m_pictureImages;   // by feature: its image's hash, decoded
+    void startPictureBuild();
+    std::shared_ptr<PictureState> m_pictureState;
     // Designs in designs (cc/doc/Project.h).
     void toggleDataPanel();
     void insertDesign(const QString& path, const QString& mirror = {});   // mirror: "YZ" | "XZ" | "XY" (its mirror image)

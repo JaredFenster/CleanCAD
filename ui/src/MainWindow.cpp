@@ -2473,6 +2473,7 @@ void MainWindow::buildCanvas()
     connect(m_viewport->view(), &cc::render::ViewWindow::meshesRefined, this, [this] {
         if (!m_previewShown) updatePictures(m_last);
     });
+    connect(m_viewport->view(), &cc::render::ViewWindow::capturePreparing, this, &MainWindow::finishPictures);
     connect(m_viewport->view(), &cc::render::ViewWindow::cameraChanged, this, [this] {
         if (m_jog)
             m_jog->refresh();   // (a fixed size on screen)
@@ -3835,6 +3836,7 @@ std::string MainWindow::uiState() const
         j["part_trees"] = {{"trees", trees}, {"pending", m_browser->partTreesPending()}};
     }
     j["on_result_ms"] = m_onResultMs;
+    j["pictures"] = pictureStats();
     {
         const cc::doc::StallScope::Stats st = cc::doc::StallScope::stats();
         nlohmann::json recent = nlohmann::json::array();

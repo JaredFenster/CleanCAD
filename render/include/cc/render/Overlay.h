@@ -14,6 +14,9 @@
 
 #include <string>
 #include <vector>
+#include <memory>
+
+namespace cc::kernel { struct MeshData; }
 
 class QKeyEvent;
 
@@ -110,6 +113,10 @@ struct Reference {
     bool empty() const { return lines.empty() && points.empty() && quads.empty(); }
 };
 
+struct ModelImageGeometry {
+    std::vector<float> vertices, normals;
+};
+
 struct ModelImage {
     std::string id;
     QImage image;
@@ -121,6 +128,12 @@ struct ModelImage {
     float roughness = .45f, metallic = 0;
     bool repeat = false, surface = false;
     int layer = 0;                     // finishes first, decals in timeline order
+    // Prepared off-thread and shared across unchanged image updates. Tool images
+    // can continue filling the ordinary vectors above.
+    std::shared_ptr<const ModelImageGeometry> geometry;
+    std::shared_ptr<const cc::kernel::MeshData> sourceMesh;
+    const std::vector<float>& vertexData() const { return geometry ? geometry->vertices : vertices; }
+    const std::vector<float>& normalData() const { return geometry ? geometry->normals : normals; }
 };
 
 // Takes the view's left button, hover and keys (a sketch tool); the middle button and the wheel

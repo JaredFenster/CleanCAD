@@ -74,9 +74,20 @@ TEST_CASE("meshes round-trip through their binary form")
     CHECK(back.edgeLines == m.edgeLines);
     CHECK(back.silhouettes == m.silhouettes);
     CHECK(back.faces.size() == m.faces.size());
+    CHECK(back.surfaceUV == m.surfaceUV);
     CHECK(back.edges.size() == m.edges.size());
     CHECK(back.deflection == m.deflection);
     CHECK(back.boundsMax == m.boundsMax);
+
+    // Release 1.0 caches end before the UV array. They remain usable and map
+    // materials through the legacy vertex-projection fallback.
+    auto legacy = bytes;
+    legacy[4] = 6;
+    legacy.resize(legacy.size() - sizeof(uint64_t) - m.surfaceUV.size() * sizeof(m.surfaceUV.front()));
+    MeshData old;
+    REQUIRE(deserialize(legacy.data(), legacy.size(), old));
+    CHECK(old.surfaceUV.empty());
+    CHECK(old.indices == m.indices);
 
     MeshData bad;
     CHECK_FALSE(deserialize(bytes.data(), bytes.size() / 2, bad));   // cut short
@@ -86,6 +97,23 @@ TEST_CASE("meshes round-trip through their binary form")
     auto previous = bytes;
     previous[4] = 5;   // older meshes omitted spline fillet boundaries, including meshes inside document packs
     CHECK_FALSE(deserialize(previous.data(), previous.size(), bad));
+}
+
+TEST_CASE("appending mesh-only geometry preserves the native UV indices")
+{
+    MeshData native = tessellate(BRepPrimAPI_MakeCylinder(10, 20).Shape());
+    REQUIRE(native.surfaceUV.size() == native.vertices.size());
+    auto meshOnly = native;
+    meshOnly.surfaceUV.clear();
+    MeshData combined = native;
+    combined.append(meshOnly);
+    REQUIRE(combined.surfaceUV.size() == combined.vertices.size());
+    CHECK(std::equal(native.surfaceUV.begin(), native.surfaceUV.end(), combined.surfaceUV.begin()));
+    CHECK(std::isnan(combined.surfaceUV[native.vertices.size()][0]));
+    meshOnly.append(native);
+    REQUIRE(meshOnly.surfaceUV.size() == meshOnly.vertices.size());
+    CHECK(std::isnan(meshOnly.surfaceUV[0][0]));
+    CHECK(std::equal(native.surfaceUV.begin(), native.surfaceUV.end(), meshOnly.surfaceUV.begin() + native.vertices.size()));
 }
 
 TEST_CASE("the disk cache keys on the B-rep and survives damage")
