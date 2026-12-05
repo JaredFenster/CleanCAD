@@ -20,7 +20,9 @@ void main()
     vUvOpacity = vec3(inUv, image.params.x);
     vNormal = mat3(image.view) * mat3(image.model) * inNormal;
     vViewPos = (image.view * world).xyz;
-    if (image.params.y > 0.5) vViewPos.xy = vec2(0.0);
+    // Orthographic rays remain parallel even when close-up zoom puts geometry
+    // behind the nominal eye. Retaining its depth flipped the lighting there.
+    if (image.params.y > 0.5) vViewPos = vec3(0.0, 0.0, -1.0);
     vStyle = image.style;
     gl_Position = image.viewProj * world;
     gl_Position.z -= image.params.z * gl_Position.w;

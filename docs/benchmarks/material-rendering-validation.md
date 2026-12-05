@@ -54,3 +54,24 @@ These are individual local captures and timings, not an FPS or latency guarantee
 The Windows offscreen OpenGL attempt could not create a graphics device, before
 rendering the fixtures. OpenGL, Vulkan and Linux are not validated by this run.
 Geometry, document feature definitions and modeling operations are unchanged.
+
+## Follow-up: color boundary during orthographic close-ups
+
+The material shader previously zeroed the view-space position's X/Y components
+for orthographic lighting but retained Z. Orthographic projection deliberately
+continues displaying geometry on both sides of its nominal eye plane during close
+zooms. Normalizing that position reversed the lighting direction when Z crossed
+zero, producing a moving color boundary on surfaces. The material shader now uses
+a constant orthographic viewing direction, as the ordinary solid shader does.
+Perspective continues using the actual surface-to-eye vector.
+
+`material_zoom_color_ui` reproduces this with a sloping planar face, samples three
+finishes from 1x to 32x zoom, and verifies that the eye crosses the sampled surface.
+Against `a8616f4`, the maximum channel shifts were 10 (gold), 21 (steel) and 26
+(satin). With the correction, all three shifts are zero. A separate perspective
+sample still changes from RGB (127,130,135) to (179,183,189) as its reflection angle
+changes. Projection switching and graphics reset restore the original finish.
+
+The follow-up passes 118 checks across five D3D11 UI scripts:
+`material_zoom_color_ui`, `material_navigation_ui`, `surface_appearance_ui`,
+`close_view_ui`, and `screenshot_ui`. The existing platform limits above still apply.
