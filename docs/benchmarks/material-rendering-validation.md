@@ -75,3 +75,36 @@ changes. Projection switching and graphics reset restore the original finish.
 The follow-up passes 118 checks across five D3D11 UI scripts:
 `material_zoom_color_ui`, `material_navigation_ui`, `surface_appearance_ui`,
 `close_view_ui`, and `screenshot_ui`. The existing platform limits above still apply.
+
+## Follow-up: live refinement flicker and visible-edge fringes
+
+Finer meshes previously became visible before their background-prepared finishes.
+The source-mesh guard then hid the old finish until its replacement arrived,
+briefly exposing the plain body color. The viewport now retains the last complete
+mesh/finish pair for an unchanged B-rep while preparing the desired tessellation.
+It publishes the new pair together and immediately synchronizes secondary views.
+Geometry edits invalidate the retained pair; clearing a finish releases it.
+
+Visible edges also previously wrote depth before finishes were drawn. Even the
+soft, partly transparent edge fringes masked the later material pass, leaving pale
+steps on dark surfaces. Surface colors, finishes and decals now draw before edges.
+
+`material_edges_refinement_ui` uses generated fixtures and captures live frames
+through the markup canvas, whose capture does not wait for material preparation.
+Against `810e1a3`, a 25-part torus assembly shows five white frames in 60 captures
+while its drawn triangle count grows from 474,500 to 1,885,000. The fixed run shows
+zero white frames over the same refinement. A dark textured block in visible-edge
+mode drops from 727 bright fringe pixels to zero. The test also checks a curved
+edge, a same-body geometry edit, and finish removal.
+
+Twelve D3D11 UI scripts pass, totaling 245 checks: `material_edges_refinement_ui`,
+`material_navigation_ui`, `material_zoom_color_ui`, `surface_appearance_ui`,
+`appearance_ui`, `appearance_paint_ui`, `picture_ui`, `graphics_reset_ui`,
+`screenshot_ui`, `display_controls_ui`, `view_navigation_ui`, and `agent_markup_ui`.
+The graphics-reset texture comparison permits one byte of channel rounding, as
+the visibility-restoration check already does: the initial strict comparison
+found one differing byte out of 2,918,400, with a delta of one.
+
+The large repeated-torus stress fixture still logs a roughly 290 ms frame/upload
+stall at its finest transition; this fix does not eliminate GPU upload costs.
+The existing platform limits above still apply.

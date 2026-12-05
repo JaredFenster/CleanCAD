@@ -63,7 +63,11 @@ def run():
     d.appearance(body, preset="carbon_fiber")
     woven = shot("carbon_fiber")
     check("carbon weave renders", woven != shiny)
-    check("graphics reset keeps textured appearance", cc.app.reset_graphics()["ok"] and shot("carbon_reset") == woven)
+    reset_ok = cc.app.reset_graphics()["ok"]
+    reset_pixels = shot("carbon_reset")
+    # As with visibility restoration below, D3D11 may round a shaded byte by one.
+    check("graphics reset keeps textured appearance", reset_ok and reset_pixels[:3] == woven[:3] and
+          max(abs(a-b) for a,b in zip(reset_pixels[3], woven[3])) <= 1)
     texture = png(folder / "texture.png", 64, 64, lambda x, y: (220, 30, 20, 255) if (x//8+y//8)%2 else (20, 70, 230, 255))
     d.appearance(body, "#ffffff", texture=texture, roughness=.7, texture_scale=8)
     tiled = shot("tiled")

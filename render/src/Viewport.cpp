@@ -34,6 +34,7 @@ Viewport::Viewport(GraphicsApi api, QWidget* parent)
     connect(m_window, &ViewWindow::selectionChanged, this, &Viewport::selectionChanged);
     connect(m_window, &ViewWindow::hoverChanged, this, &Viewport::hoverChanged);
     connect(m_window, &ViewWindow::statsChanged, this, [this] { refreshPanes(); });
+    connect(m_window, &ViewWindow::imagesChanged, this, [this] { refreshPanes(); });
 }
 
 void Viewport::setMultipleViews(bool on)

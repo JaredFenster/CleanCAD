@@ -257,6 +257,9 @@ public:
     const Reference& reference() const { return m_reference; }
     // Pictures in the model's space: a texture and triangles (x, y, z, u, v). Kept by id; an image unchanged isn't sent again.
     void setImages(std::vector<ModelImage> images);
+    // Desired tessellations for asynchronous material preparation. Display and
+    // picking keep the preceding complete mesh/finish pair until publication.
+    std::vector<SceneObject> pictureObjects() const;
     // What a tool paints on the model while it's open (ids of their own, kept apart from the document's pictures).
     void setToolImages(std::vector<ModelImage> images);
     // Hovering and picking it (Fusion lets you hover and select all of it); presses that drag it
@@ -309,6 +312,7 @@ public:
 signals:
     void meshesRefined(); // UV attachments must use the same surface triangles
     void capturePreparing(); // after mesh refinement, before the offscreen frame
+    void imagesChanged();    // synchronize secondary panes with an atomic mesh/finish swap
     void statsChanged(const cc::render::FrameStats& stats);
     void benchmarkFinished(double avgFrameMs, double worstFrameMs, double avgCpuMs);
     void firstFrameRendered();
@@ -603,6 +607,11 @@ private:
         int first = 0, count = 0;
     };
     std::map<std::string, GpuImage> m_images;
+    struct PreparedImageMesh {
+        TopoDS_Shape shape;
+        std::shared_ptr<const cc::kernel::MeshData> mesh;
+    };
+    std::unordered_map<std::string, PreparedImageMesh> m_preparedImageMeshes;
     std::unique_ptr<QRhiGraphicsPipeline> m_imagePipeline;
     std::unique_ptr<QRhiShaderResourceBindings> m_imageLayoutSrb;
     Reference m_reference;

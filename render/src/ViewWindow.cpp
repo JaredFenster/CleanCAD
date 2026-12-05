@@ -3522,6 +3522,26 @@ void ViewWindow::recordFrame(QRhiCommandBuffer* cb, QRhiRenderTarget* rt, QRhiRe
     if (drawFaces)
         drawAll(m_meshPipeline.get(), faceDraws, false);
     drawAll(m_highlightPipeline.get(), pulledHighlights, false);   // (before the edges: they stay over it)
+    if (drawFaces)
+        drawAll(m_transparentPipeline.get(), transparentDraws, false);
+    if (drawFaces)
+        drawAll(m_highlightPipeline.get(), faceColorDraws, false);
+    // Finish the surfaces before blending their anti-aliased edges. Edge depth
+    // writes used to mask materials across the whole fringe, leaving the plain
+    // body color underneath it and turning sloping dark edges into pale steps.
+    if (haveImages) {
+        setPipeline(m_imagePipeline.get());
+        cb->setViewport(vp);
+        std::vector<GpuImage*> layers;
+        for (auto& [id, g] : m_images) if (g.count && g.srb) layers.push_back(&g);
+        std::stable_sort(layers.begin(), layers.end(), [](const auto* a, const auto* b) { return a->item.layer < b->item.layer; });
+        for (auto* g : layers) {
+            const QRhiCommandBuffer::VertexInput vin(g->vertices.get(), 0);
+            cb->setVertexInput(0, 1, &vin);
+            cb->setShaderResources(g->srb.get());
+            cb->draw(quint32(g->count));
+        }
+    }
     if (drawEdges) {
         drawAll(m_edgePipeline.get(), edgeDraws, true);
         bool bound = false;
@@ -3568,12 +3588,8 @@ void ViewWindow::recordFrame(QRhiCommandBuffer* cb, QRhiRenderTarget* rt, QRhiRe
             cb->draw(4, d.count);
         }
     }
-    if (drawFaces)
-        drawAll(m_transparentPipeline.get(), transparentDraws, false);
     if (drawEdges)
         drawAll(m_edgeTransparentPipeline.get(), transparentEdgeDraws, true);
-    if (drawFaces)
-        drawAll(m_highlightPipeline.get(), faceColorDraws, false);
     if (hiddenEdges) {
         drawAll(m_hlEdgeHiddenPipeline.get(), hiddenModelEdges, true);
         setPipeline(m_hlEdgeHiddenPipeline.get());
@@ -3586,19 +3602,6 @@ void ViewWindow::recordFrame(QRhiCommandBuffer* cb, QRhiRenderTarget* rt, QRhiRe
             cb->setVertexInput(0, 2, vin, d.batch->edgeIbuf.get(), 0, QRhiCommandBuffer::IndexUInt32);
             for (const auto& [first, count] : d.edges) cb->drawIndexed(count, 1, first);
             batchDrawCalls += d.edges.size();
-        }
-    }
-    if (haveImages) {
-        setPipeline(m_imagePipeline.get());
-        cb->setViewport(vp);
-        std::vector<GpuImage*> layers;
-        for (auto& [id, g] : m_images) if (g.count && g.srb) layers.push_back(&g);
-        std::stable_sort(layers.begin(), layers.end(), [](const auto* a, const auto* b) { return a->item.layer < b->item.layer; });
-        for (auto* g : layers) {
-            const QRhiCommandBuffer::VertexInput vin(g->vertices.get(), 0);
-            cb->setVertexInput(0, 1, &vin);
-            cb->setShaderResources(g->srb.get());
-            cb->draw(quint32(g->count));
         }
     }
     drawAll(m_highlightPipeline.get(), faceHighlights, false);
@@ -3729,13 +3732,7 @@ void ViewWindow::requestRefinements(const std::vector<uint32_t>& visible)
             }
         if (!dropped)
             return;
-        const auto& objects = m_scene.objects();
-        for (size_t i = 0; i < objects.size(); ++i) {
-            const auto& base = m_scene.baseMesh(i);
-            if (objects[i].mesh != base && base && !objects[i].shape.IsNull() &&
-                !m_refined.count(std::hash<TopoDS_Shape>{}(objects[i].shape)))
-                m_scene.setMesh(i, base);
-        }
+        useRefinedMeshes(); // textured bodies return to base geometry with their matching finish
         // (Their GPU buffers after this frame's gone: it may still use them.)
         QPointer<ViewWindow> self(this);
         QMetaObject::invokeMethod(this, [self] {
@@ -3807,18 +3804,37 @@ void ViewWindow::applyRefined(size_t key, double deflection, std::shared_ptr<con
     requestFrame();
 }
 
-void ViewWindow::useRefinedMeshes()
+std::vector<SceneObject> ViewWindow::pictureObjects() const
 {
-    const auto& objects = m_scene.objects();
+    auto objects = m_scene.objects();
     for (size_t i = 0; i < objects.size(); ++i) {
-        const SceneObject& o = objects[i];
+        SceneObject& o = objects[i];
         if (o.shape.IsNull() || !o.mesh)
             continue;
+        if (m_scene.baseMesh(i)) o.mesh = m_scene.baseMesh(i);
         auto it = m_refined.find(std::hash<TopoDS_Shape>{}(o.shape));
         if (it == m_refined.end() || !it->second.mesh || !it->second.shape.IsEqual(o.shape))
             continue;
-        if (it->second.mesh != o.mesh && it->second.mesh->deflection < o.mesh->deflection)
-            m_scene.setMesh(i, it->second.mesh);
+        if (it->second.mesh->deflection < o.mesh->deflection)
+            o.mesh = it->second.mesh;
+    }
+    return objects;
+}
+
+void ViewWindow::useRefinedMeshes()
+{
+    const auto desired = pictureObjects();
+    for (size_t i = 0; i < desired.size(); ++i) {
+        const auto& o = desired[i];
+        auto mesh = o.mesh;
+        // Only retain a prepared pair for the SAME B-rep. Geometry edits must
+        // never display an old shape merely because its body ID was reused.
+        const auto prepared = m_preparedImageMeshes.find(o.id);
+        if (!o.shape.IsNull() && prepared != m_preparedImageMeshes.end() &&
+            prepared->second.shape.IsEqual(o.shape))
+            mesh = prepared->second.mesh;
+        if (mesh && mesh != m_scene.objects()[i].mesh)
+            m_scene.setMesh(i, std::move(mesh));
     }
 }
 
@@ -5218,8 +5234,14 @@ void ViewWindow::rebuildTextAtlas()
 void ViewWindow::setImages(std::vector<ModelImage> images)
 {
     ++m_imageRevision;
+    m_preparedImageMeshes.clear();
     std::set<std::string> present;
     for (ModelImage& item : images) {
+        if (item.sourceMesh) {
+            const int object = m_scene.indexOf(item.object);
+            if (object >= 0)
+                m_preparedImageMeshes[item.object] = {m_scene.objects()[size_t(object)].shape, item.sourceMesh};
+        }
         present.insert(item.id);
         GpuImage& g = m_images[item.id];
         if (g.item.imageKey != item.imageKey || g.item.repeat != item.repeat || g.item.image.isNull())
@@ -5230,6 +5252,9 @@ void ViewWindow::setImages(std::vector<ModelImage> images)
     }
     for (auto it = m_images.begin(); it != m_images.end();)
         it = present.count(it->first) || it->first.rfind("tool:", 0) == 0 ? std::next(it) : m_images.erase(it);
+    useRefinedMeshes();
+    dropUnusedMeshes();
+    emit imagesChanged();
     requestFrame();
 }
 
@@ -5249,6 +5274,7 @@ void ViewWindow::setToolImages(std::vector<ModelImage> images)
     }
     for (auto it = m_images.begin(); it != m_images.end();)
         it = it->first.rfind("tool:", 0) != 0 || present.count(it->first) ? std::next(it) : m_images.erase(it);
+    emit imagesChanged();
     requestFrame();
 }
 

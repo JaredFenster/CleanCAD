@@ -236,7 +236,7 @@ void MainWindow::updatePictures(const cc::doc::RegenResultPtr& r)
     auto& state = *m_pictureState;
     PictureRequest request;
     request.result = r;
-    request.objects = m_viewport->scene().objects();
+    request.objects = m_viewport->view()->pictureObjects();
     request.componentColors = m_componentColors;
     request.revision = ++state.revision;
     if (r && r->finalState) for (const auto& [id, picture] : r->finalState->pictures)
