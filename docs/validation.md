@@ -7,6 +7,11 @@ the initial public release; it does not claim every platform or workflow is cove
 
 ## Reproduce
 
+For the 1.0.1 material rendering changes, see the
+[rendering validation report](benchmarks/material-rendering-validation.md). The desktop workflow
+also runs the new navigation, close-zoom color and live-refinement regressions on Windows D3D11
+and Linux OpenGL and Vulkan before publishing downloads.
+
 Build with the instructions in [getting started](getting-started.md), then run:
 
 ```sh

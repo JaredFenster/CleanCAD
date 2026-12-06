@@ -22,10 +22,12 @@ jobs:
             qt: win64_msvc2022_64
             triplet: x64-windows
             platform: windows-x86_64
+            graphics_api: d3d11
           - os: ubuntu-24.04
             qt: linux_gcc_64
             triplet: x64-linux
             platform: linux-x86_64
+            graphics_api: opengl
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
     env:
@@ -110,9 +112,13 @@ jobs:
         run: python scripts/test.py --build-dir build/release --tests test_app_updater test_release_updates test_joint_lock test_assembly_files test_agent_markup_restart test_projected_curve test_engineering_tools test_pierce test_guided_loft test_curve_controls test_surface_appearance test_weldment_mold test_loft_network test_surface_identity app_update_ui keybindings_ui assembly_browser_ui cut_preview_ui sketch_orientation_ui spacemouse_ui agent_markup_ui workspace_docking_ui workspace_agents_ui projected_curve_ui engineering_tools_ui pierce_ui curve_controls_ui loft_chains_ui selection_boxes_ui surface_appearance_ui surface_identity_ui weldment_ui automation_ui activity_ui --output build/validation/desktop --timeout 180
       - name: Package and verify portable runtime
         run: python scripts/package_release.py --build build/release --output build/downloads --revision ${{ github.sha }}
+      - name: Material API and mesh-cache regressions
+        run: python scripts/test.py --build-dir build/release --tests test_pictures_parts test_remesh_equivalence test_mesh_tab --output build/validation/material-api --timeout 180
+      - name: Material rendering and navigation regressions
+        run: python scripts/test.py --build-dir build/release --tests material_navigation_ui material_zoom_color_ui material_edges_refinement_ui appearance_ui appearance_paint_ui picture_ui graphics_reset_ui screenshot_ui display_controls_ui view_navigation_ui close_view_ui --api ${{ matrix.graphics_api }} --cold-cache --output build/validation/material-rendering --timeout 180
       - name: Linux Vulkan screenshots and graphics restart
         if: runner.os == 'Linux'
-        run: python scripts/test.py --build-dir build/release --tests graphics_reset_ui cut_preview_ui --api vulkan --output build/validation/vulkan --timeout 180
+        run: python scripts/test.py --build-dir build/release --tests material_navigation_ui material_zoom_color_ui material_edges_refinement_ui graphics_reset_ui cut_preview_ui screenshot_ui --api vulkan --cold-cache --output build/validation/vulkan --timeout 180
       - name: Relocated headless UI and dependency check
         run: python scripts/verify_release.py --archive build/downloads/CleanCAD-${{ matrix.platform }}.zip --output build/relocated --revision ${{ github.sha }}
       - name: Linux startup without a Vulkan driver

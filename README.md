@@ -1,4 +1,4 @@
-# CleanCAD 1.0
+# CleanCAD 1.0.1
 
 **Parametric CAD for clean, intentional modelling.**
 
@@ -6,7 +6,7 @@ CleanCAD is a native desktop CAD application for Windows and Linux, built for ha
 and AI assistance through MCP. Constrain a sketch, drive a part with parameters, assemble a mechanism, or
 let a connected AI agent work on the same document and feature history.
 
-[Download CleanCAD 1.0](https://github.com/JaredFenster/CleanCAD/releases/tag/v1.0.0) | [Release notes](docs/releases/1.0.md) | [Build & run](docs/getting-started.md) · [Connect through MCP](docs/mcp.md) ·
+[Download CleanCAD 1.0.1](https://github.com/JaredFenster/CleanCAD/releases/tag/v1.0.1) | [Release notes](docs/releases/1.0.1.md) | [Build & run](docs/getting-started.md) · [Connect through MCP](docs/mcp.md) ·
 [Example model](examples/parametric_mount.py)
 
 <p align="center">
