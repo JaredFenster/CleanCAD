@@ -9,6 +9,11 @@ let a connected AI agent work on the same document and feature history.
 [Download CleanCAD 1.0](https://github.com/JaredFenster/CleanCAD/releases/tag/v1.0.0) | [Release notes](docs/releases/1.0.md) | [Build & run](docs/getting-started.md) · [Connect through MCP](docs/mcp.md) ·
 [Example model](examples/parametric_mount.py)
 
+<p align="center">
+  <img src="docs/images/cleancad-ferrari-v12.png" width="49%" alt="">
+  <img src="docs/images/cleancad-suspension.png" width="49%" alt="">
+</p>
+
 ![CleanCAD in Carbon dark mode: a parametric mounting plate with a raised boss, rounded corners, mounting holes, named sketches and an editable feature timeline.](docs/images/workspace-carbon.png)
 
 *An actual CleanCAD window. The [mounting plate example](examples/parametric_mount.py) generates this model and its feature history.*
