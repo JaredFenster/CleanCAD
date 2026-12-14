@@ -394,26 +394,36 @@ std::string offsetFailure(BRepOffset_Error error)
     }
 }
 
-// A shell with open faces, as Fusion makes it when the thick-solid algorithm can't: the body
+// A shell with open planar faces when the thick-solid algorithm can't join its rims: the body
 // offset by the thickness (inside: the void; outside: the grown body), minus the other, minus a
 // prism through each removed (planar) face for the opening. Faces are named from their
 // originals (offset faces generated from them).
-OpResult shellByCut(const TopoDS_Shape& shape, const TopTools_ListOfShape& remove, double t, GeomAbs_JoinType join)
+OpResult shellByCut(const TopoDS_Shape& shape, const TopTools_ListOfShape& remove, double t, GeomAbs_JoinType join,
+                    bool intersect)
 {
     BRepOffsetAPI_MakeOffsetShape off;
-    off.PerformByJoin(shape, -t, 1e-4, BRepOffset_Skin, false, false, join);
+    off.PerformByJoin(shape, -t, 1e-4, BRepOffset_Skin, intersect, false, join);
     if (!off.IsDone())
         throw KernelError(offsetFailure(off.MakeOffset().Error()));
+    // IsDone also accepts partial/open offsets. Never cut with one, or silently
+    // choose the last component of an offset that splits into several shells.
     TopoDS_Shell sh;
-    for (TopExp_Explorer ex(off.Shape(), TopAbs_SHELL); ex.More(); ex.Next())
+    for (TopExp_Explorer ex(off.Shape(), TopAbs_SHELL); ex.More(); ex.Next()) {
+        if (!sh.IsNull())
+            throw KernelError("the shell's offset split into multiple shells");
         sh = TopoDS::Shell(ex.Current());
+    }
     if (sh.IsNull())
         throw KernelError("the shell gave no offset surface");
     TopoDS_Solid offsetSolid = BRepBuilderAPI_MakeSolid(sh).Solid();
-    BRepLib::OrientClosedSolid(offsetSolid);
+    if (!BRepLib::OrientClosedSolid(offsetSolid))
+        throw KernelError("the shell's offset is not closed");
+    checkValid(offsetSolid, "the shell's offset");
     const bool inside = t > 0;
     const TopoDS_Shape big = inside ? shape : TopoDS_Shape(offsetSolid);
     const TopoDS_Shape small = inside ? TopoDS_Shape(offsetSolid) : shape;
+    TopTools_IndexedMapOfShape offsetFaces;
+    TopExp::MapShapes(offsetSolid, TopAbs_FACE, offsetFaces);
     TopTools_ListOfShape tools;
     tools.Append(small);
     for (const TopoDS_Shape& f : remove) {
@@ -427,20 +437,22 @@ OpResult shellByCut(const TopoDS_Shape& shape, const TopTools_ListOfShape& remov
         if (face.Orientation() == TopAbs_REVERSED)
             n.Reverse();
         // The opening's outline: the face on the inner surface (inside: its offset).
-        TopoDS_Shape at = face;
+        TopTools_IndexedMapOfShape openings;
         if (inside) {
-            at = TopoDS_Shape();
             for (const TopoDS_Shape& g : off.Generated(face))
-                if (g.ShapeType() == TopAbs_FACE)
-                    at = g;
-            if (at.IsNull())
-                for (const TopoDS_Shape& g : off.Modified(face))
-                    if (g.ShapeType() == TopAbs_FACE)
-                        at = g;
-            if (at.IsNull())
+                if (offsetFaces.Contains(g))
+                    openings.Add(g);
+            for (const TopoDS_Shape& g : off.Modified(face))
+                if (offsetFaces.Contains(g))
+                    openings.Add(g);
+            if (openings.IsEmpty())
                 throw KernelError("the shell lost a removed face's offset");
+        } else {
+            openings.Add(face);
         }
-        tools.Append(BRepPrimAPI_MakePrism(at, gp_Vec(n) * (std::abs(t) * 1.5 + 1e-3)).Shape());
+        // Intersections can split one cap into several faces; open every piece.
+        for (int i = 1; i <= openings.Extent(); ++i)
+            tools.Append(BRepPrimAPI_MakePrism(openings(i), gp_Vec(n) * (std::abs(t) * 1.5 + 1e-3)).Shape());
     }
     BRepAlgoAPI_Cut cut;
     TopTools_ListOfShape args;
@@ -565,13 +577,19 @@ OpResult shellPrepared(const OpRequest& req)
         r.history = offsetHistory(shape, r.shape, mk, remove);
         return r;
     }
-    try {
-        return shellByCut(shape, remove, t, join);
-    } catch (const KernelError&) {
-        if (!firstError.empty())
-            throw KernelError(firstError);
-        throw;
+    // The boolean fallback needs the same intersection retry as the thick-solid
+    // path. A plain offset can report success after dropping the filleted walls
+    // and caps of a multi-opening body; the intersection pass trims them together.
+    for (const bool intersect : {false, true}) {
+        try {
+            return shellByCut(shape, remove, t, join, intersect);
+        } catch (const KernelError& e) {
+            if (firstError.empty())
+                firstError = e.what();
+        } catch (const Standard_Failure&) {
+        }
     }
+    throw KernelError(firstError.empty() ? offsetFailure(BRepOffset_UnknownError) : firstError);
 }
 
 OpResult shell(const OpRequest& req)
