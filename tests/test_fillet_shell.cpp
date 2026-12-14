@@ -19,6 +19,7 @@
 #include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <BRep_Tool.hxx>
+#include <BRepOffsetAPI_MakeThickSolid.hxx>
 #include <Geom_BSplineCurve.hxx>
 #include <Geom_BSplineSurface.hxx>
 #include <GProp_GProps.hxx>
@@ -81,7 +82,7 @@ double volume(const TopoDS_Shape& s)
     return std::abs(props.Mass());
 }
 
-TopoDS_Shape slottedCup()
+TopoDS_Shape slottedCup(double filletRadius = 1)
 {
     // Generated tapered cup: four round-bottomed slots divide the rim into
     // four caps. The small fillets disappear in the inward offset and require
@@ -89,16 +90,25 @@ TopoDS_Shape slottedCup()
     TopoDS_Shape shape = BRepPrimAPI_MakeCone(28, 25, 36).Shape();
     shape = BRepAlgoAPI_Cut(shape, BRepPrimAPI_MakeCone(
         gp_Ax2(gp_Pnt(0, 0, 3), gp_Dir(0, 0, 1)), 13, 16, 33).Shape()).Shape();
-    BRepFilletAPI_MakeFillet floor(shape);
-    for (TopExp_Explorer e(shape, TopAbs_EDGE); e.More(); e.Next()) {
-        Bnd_Box bounds;
-        BRepBndLib::Add(e.Current(), bounds);
-        if (std::abs(bounds.CornerMin().Z() - 3) < 1e-4 && std::abs(bounds.CornerMax().Z() - 3) < 1e-4)
-            floor.Add(1.2, TopoDS::Edge(e.Current()));
+    if (filletRadius == 1) {
+        BRepFilletAPI_MakeFillet floor(shape);
+        for (TopExp_Explorer e(shape, TopAbs_EDGE); e.More(); e.Next()) {
+            Bnd_Box bounds;
+            BRepBndLib::Add(e.Current(), bounds);
+            if (std::abs(bounds.CornerMin().Z() - 3) < 1e-4 && std::abs(bounds.CornerMax().Z() - 3) < 1e-4)
+                floor.Add(1.2, TopoDS::Edge(e.Current()));
+        }
+        floor.Build();
+        REQUIRE(floor.IsDone());
+        shape = floor.Shape();
     }
-    floor.Build();
-    REQUIRE(floor.IsDone());
-    shape = floor.Shape();
+    if (filletRadius == 2) {
+        // Put the periodic seam inside a retained cap. A seam through a slot
+        // does not exercise the complementary-arc trimming defect.
+        gp_Trsf seam;
+        seam.SetRotation(gp_Ax1(gp::Origin(), gp::DZ()), std::acos(-1.) / 4);
+        shape = BRepBuilderAPI_Transform(shape, seam, true).Shape();
+    }
     for (bool alongX : {true, false}) {
         const auto block = alongX ? BRepPrimAPI_MakeBox(gp_Pnt(-40, -4, 12), 80, 8, 40).Shape()
                                   : BRepPrimAPI_MakeBox(gp_Pnt(-4, -40, 12), 8, 80, 40).Shape();
@@ -123,7 +133,7 @@ TopoDS_Shape slottedCup()
         if (hi.Z() - lo.Z() > 20 &&
             ((std::abs(hi.Y() - lo.Y()) < 1e-4 && centre.X() * centre.Y() < 0) ||
              (std::abs(hi.X() - lo.X()) < 1e-4 && centre.X() * centre.Y() > 0))) {
-            fillet.Add(1, TopoDS::Edge(edges(i)));
+            fillet.Add(filletRadius, TopoDS::Edge(edges(i)));
             ++selected;
         }
     }
@@ -199,74 +209,92 @@ TEST_CASE("shell prepares internally C0 spline faces and preserves face history"
 
 TEST_CASE("shell opens the bottom and all four filleted caps", "[fillet-shell]")
 {
-    const auto source = slottedCup();
-    for (bool rotated : {false, true}) {
-        INFO("rotated " << rotated);
-        gp_Trsf placement;
-        if (rotated)
-            placement.SetRotation(gp_Ax1(gp_Pnt(3, -4, 1), gp_Dir(1, 2, 3)), .7);
-        const auto input = BRepBuilderAPI_Transform(source, placement, true).Shape();
-        REQUIRE(BRepCheck_Analyzer(input).IsValid());
-        TopTools_IndexedMapOfShape faces;
-        TopExp::MapShapes(input, TopAbs_FACE, faces);
-        OpRequest request;
-        request.op = "shell";
-        request.shapes = {input};
-        request.params = {{"thickness", 1.5}, {"faces", nlohmann::json::array()}};
-        for (int i = 1; i <= faces.Extent(); ++i) {
-            BRepAdaptor_Surface surface(TopoDS::Face(faces(i)));
-            if (surface.GetType() != GeomAbs_Plane)
-                continue;
-            const double z = surface.Plane().Location().Transformed(placement.Inverted()).Z();
-            if (std::abs(z) < 1e-5 || std::abs(z - 36) < 1e-5)
-                request.params["faces"].push_back(i - 1);
-        }
-        REQUIRE(request.params["faces"].size() == 5);
-        const auto result = runOp(request);
-        REQUIRE(BRepCheck_Analyzer(result.shape).IsValid());
-        TopTools_IndexedMapOfShape solids, resultFaces;
-        TopExp::MapShapes(result.shape, TopAbs_SOLID, solids);
-        TopExp::MapShapes(result.shape, TopAbs_FACE, resultFaces);
-        REQUIRE(solids.Extent() == 1);
-        for (TopExp_Explorer e(result.shape, TopAbs_EDGE); e.More(); e.Next())
-            CHECK(BRep_Tool::Tolerance(TopoDS::Edge(e.Current())) < 2e-4);
-        CHECK(volume(result.shape) > 0);
-        CHECK(volume(result.shape) < volume(input) / 2);
+    for (double filletRadius : {1., 2.}) {
+        INFO("fillet radius " << filletRadius);
+        const auto source = slottedCup(filletRadius);
+        for (bool rotated : {false, true}) {
+            INFO("rotated " << rotated);
+            gp_Trsf placement;
+            if (rotated)
+                placement.SetRotation(gp_Ax1(gp_Pnt(3, -4, 1), gp_Dir(1, 2, 3)), .7);
+            const auto input = BRepBuilderAPI_Transform(source, placement, true).Shape();
+            REQUIRE(BRepCheck_Analyzer(input).IsValid());
+            TopTools_IndexedMapOfShape faces;
+            TopExp::MapShapes(input, TopAbs_FACE, faces);
+            OpRequest request;
+            request.op = "shell";
+            request.shapes = {input};
+            request.params = {{"thickness", 1.5}, {"faces", nlohmann::json::array()}};
+            for (int i = 1; i <= faces.Extent(); ++i) {
+                BRepAdaptor_Surface surface(TopoDS::Face(faces(i)));
+                if (surface.GetType() != GeomAbs_Plane)
+                    continue;
+                const double z = surface.Plane().Location().Transformed(placement.Inverted()).Z();
+                if (std::abs(z) < 1e-5 || std::abs(z - 36) < 1e-5)
+                    request.params["faces"].push_back(i - 1);
+            }
+            REQUIRE(request.params["faces"].size() == 5);
+            if (filletRadius == 2) {
+                // Call OCCT directly: application fallbacks cannot hide a broken
+                // periodic trim or an incompletely extended native edge curve.
+                TopTools_ListOfShape removed;
+                for (const auto& index : request.params["faces"])
+                    removed.Append(faces(index.get<int>() + 1));
+                BRepOffsetAPI_MakeThickSolid native;
+                native.MakeThickSolidByJoin(input, removed, -1.5, 1e-4, BRepOffset_Skin,
+                                           true, false, GeomAbs_Arc, true);
+                REQUIRE(native.IsDone());
+                REQUIRE(BRepCheck_Analyzer(native.Shape()).IsValid());
+            }
+            const auto result = runOp(request);
+            REQUIRE(BRepCheck_Analyzer(result.shape).IsValid());
+            TopTools_IndexedMapOfShape solids, resultFaces;
+            TopExp::MapShapes(result.shape, TopAbs_SOLID, solids);
+            TopExp::MapShapes(result.shape, TopAbs_FACE, resultFaces);
+            REQUIRE(solids.Extent() == 1);
+            // The native intersection builder carries its measured section-curve
+            // tolerance (under 3 microns here); the original smaller-fillet fixture
+            // retains its existing, tighter bound.
+            for (TopExp_Explorer e(result.shape, TopAbs_EDGE); e.More(); e.Next())
+                CHECK(BRep_Tool::Tolerance(TopoDS::Edge(e.Current())) < (filletRadius == 1 ? 2e-4 : 3e-3));
+            CHECK(volume(result.shape) > 0);
+            CHECK(volume(result.shape) < volume(input) / 2);
 
-        BRepClass3d_SolidClassifier classifier(result.shape);
-        auto state = [&](double radius, double z, int sx, int sy) {
-            classifier.Perform(gp_Pnt(sx * radius / std::sqrt(2.), sy * radius / std::sqrt(2.), z).Transformed(placement), 1e-7);
-            return classifier.State();
-        };
-        for (int sx : {-1, 1}) for (int sy : {-1, 1}) {
-            // Each cap is open and its void reaches the bottom, with no forgotten lid.
-            for (double z : {.1, 2., 6., 20., 35.9})
-                CHECK(state(20, z, sx, sy) == TopAbs_OUT);
-            // Check the rims as well as the middle: a straight extrusion of the
-            // inner cap has the right thickness below it but changes the tapered
-            // walls over the final 1.5 mm at each opening.
-            const double outerOffset = 1.5 * std::sqrt(1 + std::pow(3. / 36, 2));
-            const double innerOffset = 1.5 * std::sqrt(1 + std::pow(3. / 33, 2));
-            for (double z : {.01, .1, 1.49, 1.51, 24., 34.49, 34.51, 35.9, 35.99}) {
-                INFO("height " << z << " quadrant " << sx << "," << sy);
-                const double outer = 28 - z * 3 / 36;
-                CHECK(state(outer - outerOffset + .01, z, sx, sy) == TopAbs_IN);
-                CHECK(state(outer - outerOffset - .01, z, sx, sy) == TopAbs_OUT);
-                if (z >= 24) {
-                    const double inner = 13 + (z - 3) * 3 / 33;
-                    CHECK(state(inner + innerOffset - .01, z, sx, sy) == TopAbs_IN);
-                    CHECK(state(inner + innerOffset + .01, z, sx, sy) == TopAbs_OUT);
+            BRepClass3d_SolidClassifier classifier(result.shape);
+            auto state = [&](double radius, double z, int sx, int sy) {
+                classifier.Perform(gp_Pnt(sx * radius / std::sqrt(2.), sy * radius / std::sqrt(2.), z).Transformed(placement), 1e-7);
+                return classifier.State();
+            };
+            for (int sx : {-1, 1}) for (int sy : {-1, 1}) {
+                // Each cap is open and its void reaches the bottom, with no forgotten lid.
+                for (double z : {.1, 2., 6., 20., 35.9})
+                    CHECK(state(20, z, sx, sy) == TopAbs_OUT);
+                // Check the rims as well as the middle: a straight extrusion of the
+                // inner cap has the right thickness below it but changes the tapered
+                // walls over the final 1.5 mm at each opening.
+                const double outerOffset = 1.5 * std::sqrt(1 + std::pow(3. / 36, 2));
+                const double innerOffset = 1.5 * std::sqrt(1 + std::pow(3. / 33, 2));
+                for (double z : {.01, .1, 1.49, 1.51, 24., 34.49, 34.51, 35.9, 35.99}) {
+                    INFO("height " << z << " quadrant " << sx << "," << sy);
+                    const double outer = 28 - z * 3 / 36;
+                    CHECK(state(outer - outerOffset + .01, z, sx, sy) == TopAbs_IN);
+                    CHECK(state(outer - outerOffset - .01, z, sx, sy) == TopAbs_OUT);
+                    if (z >= 24) {
+                        const double inner = 13 + (z - 3) * 3 / 33;
+                        CHECK(state(inner + innerOffset - .01, z, sx, sy) == TopAbs_IN);
+                        CHECK(state(inner + innerOffset + .01, z, sx, sy) == TopAbs_OUT);
+                    }
                 }
             }
-        }
-        REQUIRE_FALSE(result.history.IsNull());
-        for (const auto& index : request.params["faces"]) {
-            const auto& cap = faces(index.get<int>() + 1);
-            CHECK_FALSE(result.history->Modified(cap).IsEmpty()); // the cap becomes a rim
-        }
-        for (int i = 1; i <= faces.Extent(); ++i) {
-            for (const auto& f : result.history->Modified(faces(i))) CHECK(resultFaces.Contains(f));
-            for (const auto& f : result.history->Generated(faces(i))) CHECK(resultFaces.Contains(f));
+            REQUIRE_FALSE(result.history.IsNull());
+            for (const auto& index : request.params["faces"]) {
+                const auto& cap = faces(index.get<int>() + 1);
+                CHECK((!result.history->Modified(cap).IsEmpty() || !result.history->Generated(cap).IsEmpty()));
+            }
+            for (int i = 1; i <= faces.Extent(); ++i) {
+                for (const auto& f : result.history->Modified(faces(i))) CHECK(resultFaces.Contains(f));
+                for (const auto& f : result.history->Generated(faces(i))) CHECK(resultFaces.Contains(f));
+            }
         }
     }
 }

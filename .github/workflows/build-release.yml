@@ -70,7 +70,7 @@ jobs:
         id: dependencies
         with:
           path: .ci/vcpkg-cache
-          key: vcpkg-release-${{ matrix.os }}-${{ matrix.triplet }}-qt6113-${{ hashFiles('vcpkg.json', 'packaging/triplets/*.cmake') }}
+          key: vcpkg-release-${{ matrix.os }}-${{ matrix.triplet }}-qt6113-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'packaging/triplets/*.cmake', 'packaging/ports/**') }}
           restore-keys: vcpkg-release-${{ matrix.os }}-${{ matrix.triplet }}-qt6113-
       - name: Bootstrap dependencies and configure
         id: configure
@@ -88,7 +88,7 @@ jobs:
         if: steps.dependencies.outputs.cache-hit != 'true'
         with:
           path: .ci/vcpkg-cache
-          key: vcpkg-release-${{ matrix.os }}-${{ matrix.triplet }}-qt6113-${{ hashFiles('vcpkg.json', 'packaging/triplets/*.cmake') }}
+          key: vcpkg-release-${{ matrix.os }}-${{ matrix.triplet }}-qt6113-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'packaging/triplets/*.cmake', 'packaging/ports/**') }}
       - name: Build
         run: cmake --build build/release --parallel 4
       - name: MCP protocol and app integration

@@ -7,6 +7,9 @@ the modelling workflows; [AGENTS.md](../AGENTS.md) documents the Python API and 
 
 OCCT 8.0.1, Eigen, spdlog, Catch2, nlohmann-json and miniz come from vcpkg, pinned by the
 `builtin-baseline` in [vcpkg.json](../vcpkg.json). Qt 6.11.3 uses aqtinstall prebuilts.
+The [OCCT overlay](../packaging/ports/opencascade/README.md) applies CleanCAD's
+native shell repairs. Keep vcpkg manifest installation enabled when updating
+dependencies; an older installed OCCT library does not contain these repairs.
 The presets use CPython 3.12.16 with a virtual environment containing nanobind, numpy and pytest:
 
 ```bash
