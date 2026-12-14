@@ -1273,8 +1273,9 @@ void System::addDimension(Dimension& d, int owner)
             throw std::invalid_argument("a distance needs a line, two points, a point and a line, or two lines");
         if (d.edge != 0 && r.size() == 2) {
             // From a circle's / arc's centre, or (tangent) its edge, to a point, a circle or a
-            // line: the centre distance (across the line), less each tangent circle's radius.
-            const bool tangent = d.edge == 2;
+            // line: the centre distance (across the line), minus the close radii or plus the far radii.
+            const bool tangent = d.edge == 2 || d.edge == 3;
+            const bool far = d.edge == 3;
             struct End {
                 int p = -1;            // a point's (or a circle's centre's) slot
                 EqB::Circ c;           // a circle / arc
@@ -1316,7 +1317,7 @@ void System::addDimension(Dimension& d, int owner)
                         d.flip = 1;
                 }
                 const double f = d.flip;
-                if (tangent && e.round && d.side == 0) {
+                if (tangent && !far && e.round && d.side == 0) {
                     // Across the line from the centre, less the radius; the line through the
                     // circle: the radius less it (never a negative value).
                     const D2 a0 = posd(ln->a), a1 = posd(ln->b), q = centreD(other);
@@ -1329,13 +1330,13 @@ void System::addDimension(Dimension& d, int owner)
                 b.add([=](const Locals& L) {
                     J dist = cross(unit(P(L, l.b) - P(L, l.a)), P(L, e.p) - P(L, l.a)) * J(f);
                     if (tangent && e.round)
-                        dist = (dist - R(L, e.c)) * J(sideSign);
+                        dist = far ? abs(dist) + R(L, e.c) : (dist - R(L, e.c)) * J(sideSign);
                     return dist - J(v);
                 });
                 return;
             }
             const End e0 = endOf(r[0]), e1 = endOf(r[1]);
-            if (tangent && d.side == 0) {
+            if (tangent && !far && d.side == 0) {
                 // The centre distance (as it's measured) against the radii: apart, the gap
                 // between the edges; within reach, the overlap; one circle inside the other, the
                 // gap between them inside.
@@ -1357,6 +1358,9 @@ void System::addDimension(Dimension& d, int owner)
                     r0 = R(L, e0.c);
                 if (tangent && e1.round)
                     r1 = R(L, e1.c);
+                // Crossing the other reference cannot turn a far dimension into a close one.
+                if (far)
+                    return abs(dist) + r0 + r1;
                 if (side == -2) {
                     const J big = r0.v > r1.v ? r0 : r1, small = r0.v > r1.v ? r1 : r0;
                     return big - dist - small;

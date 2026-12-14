@@ -471,9 +471,9 @@ sk::Sketch parseSketch(const Json& data, const FieldEval& eval, bool structureOn
         dim.midpoint = dim.type == sk::DimensionType::Distance && d.value("midpoint", false);
         if (dim.type == sk::DimensionType::Distance && d.contains("edge")) {
             const std::string e = d.value("edge", "");
-            if (e != "center" && e != "tangent")
-                throw FeatureError(id + ": 'edge' is center or tangent");
-            dim.edge = e == "tangent" ? 2 : 1;
+            if (e != "center" && e != "tangent" && e != "tangent_close" && e != "tangent_far")
+                throw FeatureError(id + ": 'edge' is center, tangent_close (or tangent), or tangent_far");
+            dim.edge = e == "center" ? 1 : e == "tangent_far" ? 3 : 2;
             dim.side = d.value("side", 0);
         }
         dim.hidden = d.value("hidden", false);

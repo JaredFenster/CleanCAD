@@ -114,7 +114,8 @@ struct Dimension {
     bool midpoint = false;
     // A distance with a circle / arc among its references: 0 as before (two circles: between
     // their radii), 1 from its centre, 2 from its edge (tangent: the centre distance less the
-    // radius, the edge nearer the other end).
+    // radius, the edge nearer the other end), 3 from the far tangent (centre
+    // distance plus the radii). Arcs use their supporting circles.
     int edge = 0;
     // Tangent (edge 2): which way it measures, fixed by the geometry when first solved (as flip):
     // 1 the centre distance less the radii; -1 the radii less it (the other end within the

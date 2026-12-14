@@ -1,4 +1,4 @@
-"""Dimensions from a circle's centre or edge (right-click Center / Tangent, while placing it and
+"""Dimensions from a circle's centre or edge (Center / Tangent Close / Tangent Far, while placing it and
 after), an arc radius's leader, and the extrude value box taking a negative number typed after
 the old one is deleted. Driven by hand in the window.
 
@@ -12,7 +12,7 @@ import tempfile
 
 import cleancad as cc
 
-S = tempfile.gettempdir()
+S = os.environ.get("CLEANCAD_SHOTS", tempfile.gettempdir())
 
 
 class Checks(dict):
@@ -53,7 +53,7 @@ click(20, 0)                                    # the point
 x, y = px(10, 6)
 cc.app.mouse("move", x, y)
 cc.app.mouse("click", x, y, button="right")
-cc.app.mouse("trigger", 0, 0, button="Tangent", widget="sketch:dimension_menu")
+cc.app.mouse("trigger", 0, 0, button="Tangent Close", widget="sketch:dimension_menu")
 cc.app.mouse("click", x, y)
 cc.app.type("12")
 cc.app.key("Return")
@@ -72,6 +72,19 @@ if at:
 x = [k for k in s.dimensions if k["id"] == kid]
 checks["center_from_menu"] = bool(x) and stored(s, kid).get("edge") == "center" and abs(x[0]["value"] - 17) < 1e-6
 
+# The opposite circle tangent adds the radius, without moving the point or circle.
+before = s.points
+at = cc.app.dimension_label(kid)
+cc.app.mouse("click", *at, button="right")
+cc.app.mouse("trigger", 0, 0, button="Tangent Far", widget="sketch:dimension_menu")
+x = next(k for k in s.dimensions if k["id"] == kid)
+checks["far_from_menu"] = stored(s, kid).get("edge") == "tangent_far" and abs(x["value"] - 22) < 1e-6 and s.points == before
+cc.app.screenshot(os.path.join(S, "edge_far_circle.png"))
+d.undo()
+checks["far_menu_undo"] = stored(s, kid).get("edge") == "center" and s.points == before
+d.redo()
+checks["far_menu_redo"] = stored(s, kid).get("edge") == "tangent_far" and s.points == before
+
 # A line's distance from a circle's centre (the circle picked, not its centre point).
 ln = s.line((-10, 15), (30, 15))
 s.horizontal(ln)
@@ -83,6 +96,66 @@ cc.app.type("18")
 cc.app.key("Return")
 y15 = s.points[ln.p0][1]
 checks["circle_centre_to_line"] = abs(y15 - 18) < 1e-6
+cc.app.key("Escape")
+line_dim = s.dimensions[-1]["id"]
+cc.app.sketch_tool("select")
+at = cc.app.dimension_label(line_dim)
+cc.app.mouse("click", *at, button="right")
+cc.app.mouse("trigger", 0, 0, button="Tangent Far", widget="sketch:dimension_menu")
+checks["far_to_line"] = abs(s.dimensions[-1]["value"] - 23) < 1e-6 and abs(s.points[ln.p0][1] - 18) < 1e-6
+cc.app.fit()
+cc.app.screenshot(os.path.join(S, "edge_far_line.png"))
+cc.app.finish_sketch()
+
+# Far while placing an arc-to-point dimension. The opposite witness is on the supporting
+# circle beyond this quarter arc; the preview and final measurement must agree.
+df = cc.Design("arc tangent far")
+sf = df.sketch("s", "XY")
+af = sf.arc((0, 0), (5, 0), (0, 5), hold=True)
+pf = sf.point((20, 0))
+cc.app.edit_sketch(sf)
+cc.app.view("top")
+cc.app.fit()
+cc.app.sketch_tool("dimension")
+click(5 / math.sqrt(2), 5 / math.sqrt(2))
+click(20, 0)
+x, y = px(10, 8)
+cc.app.mouse("move", x, y)
+cc.app.mouse("click", x, y, button="right")
+cc.app.mouse("trigger", 0, 0, button="Tangent Far", widget="sketch:dimension_menu")
+preview = cc.app.ui_state()["sketch_editor"].get("dimension_preview") or {}
+checks["arc_far_preview"] = preview.get("edge") == "tangent_far" and abs(preview.get("value", 0) - 25) < 1e-6
+cc.app.mouse("click", x, y)
+cc.app.type("30")
+cc.app.key("Return")
+fd = [k for k in sf.dimensions if stored(sf, k["id"]).get("edge") == "tangent_far"]
+checks["arc_far_drives"] = len(fd) == 1 and stored(sf, fd[0]["id"]).get("edge") == "tangent_far" and abs(sf.points[pf][0] - 25) < 1e-6
+cc.app.sketch_tool("select")
+cc.app.screenshot(os.path.join(S, "edge_far_arc.png"))
+at = cc.app.dimension_label(fd[0]["id"])
+cc.app.mouse("click", *at, button="right")
+cc.app.mouse("trigger", 0, 0, button="Tangent Close", widget="sketch:dimension_menu")
+checks["arc_far_to_close"] = abs(sf.dimensions[-1]["value"] - 20) < 1e-6 and abs(sf.points[pf][0] - 25) < 1e-6
+cc.app.finish_sketch()
+
+# Concentric rounds default to Close, but an explicit mode overrides that default.
+dc = cc.Design("concentric tangent choices")
+sc = dc.sketch("s", "XY")
+sc.circle((0, 0), r=5)
+sc.circle((0, 0), r=10)
+cc.app.edit_sketch(sc)
+cc.app.view("top")
+cc.app.fit()
+cc.app.sketch_tool("dimension")
+click(5 * math.cos(4), 5 * math.sin(4))
+click(10 * math.cos(4), 10 * math.sin(4))
+x, y = px(12, 8)
+cc.app.mouse("move", x, y)
+for choice, edge, expected in [("Tangent Far", "tangent_far", 15), ("Center", "center", 0), ("Tangent Close", "tangent", 5)]:
+    cc.app.mouse("click", x, y, button="right")
+    cc.app.mouse("trigger", 0, 0, button=choice, widget="sketch:dimension_menu")
+    preview = cc.app.ui_state()["sketch_editor"].get("dimension_preview") or {}
+    checks["concentric_" + edge] = preview.get("edge") == edge and abs(preview.get("value", -1) - expected) < 1e-6
 cc.app.key("Escape")
 cc.app.finish_sketch()
 

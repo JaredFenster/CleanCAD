@@ -171,7 +171,7 @@ double measure(const Sketch& s, const Dimension& d)
                 return pos(s, id);
             };
             auto rad = [&](const std::string& id) {
-                return d.edge == 2 && isRound(id) ? radiusOf(s, *s.curve(id)) : 0.0;
+                return (d.edge == 2 || d.edge == 3) && isRound(id) ? radiusOf(s, *s.curve(id)) : 0.0;
             };
             const std::string& a = d.refs[0];
             const std::string& b = d.refs[1];
@@ -182,6 +182,8 @@ double measure(const Sketch& s, const Dimension& d)
                 const V la = pos(s, l.a), u = pos(s, l.b) - la, p = centre(other);
                 const double len = norm(u);
                 const double across = len > 0 ? std::abs(cross(u, p - la)) / len : norm(p - la);
+                if (d.edge == 3)
+                    return across + rad(other);
                 const double out = across - rad(other);
                 return d.edge == 2 && (d.side < 0 || (d.side == 0 && out < 0)) ? -out : out;
             }
@@ -189,6 +191,8 @@ double measure(const Sketch& s, const Dimension& d)
             // gap inside (one circle in the other): never negative.
             const double dist = oriented(centre(b) - centre(a));
             const double ra = rad(a), rb = rad(b);
+            if (d.edge == 3)
+                return dist + ra + rb;
             if (d.edge != 2)
                 return dist;
             const int side = d.side != 0 ? d.side

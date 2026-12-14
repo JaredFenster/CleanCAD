@@ -12,6 +12,7 @@
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPushButton>
+#include <QStringList>
 #include <QTimer>
 #include <algorithm>
 #include <cmath>
@@ -45,13 +46,14 @@ bool SketchEditor::mousePress(QMouseEvent* e)
                     connect(this, &QObject::destroyed, menu, &QObject::deleteLater);
                     menu->setObjectName("sketch:dimension_menu");
                     auto* g = new QActionGroup(menu);
-                    for (const bool t : {false, true}) {
-                        QAction* act = menu->addAction(t ? tr("&Tangent") : tr("&Center"));
+                    const QStringList labels{tr("&Center"), tr("Tangent C&lose"), tr("Tangent &Far")};
+                    for (int mode = 1; mode <= 3; ++mode) {
+                        QAction* act = menu->addAction(labels[mode - 1]);
                         act->setCheckable(true);
-                        act->setChecked(t == m_edgeTangent);
+                        act->setChecked(mode == probe.edge);
                         g->addAction(act);
-                        connect(act, &QAction::triggered, this, [this, t] {
-                            m_edgeTangent = t;
+                        connect(act, &QAction::triggered, this, [this, mode] {
+                            m_dimensionEdge = mode;
                             rebuildOverlay();
                         });
                     }

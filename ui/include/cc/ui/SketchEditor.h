@@ -538,7 +538,7 @@ private:
 
     QMenu* m_dimMenu = nullptr;
     bool m_radialSwap = false;
-    bool m_edgeTangent = false;   // the distance being placed from a circle / arc: from its edge, not its centre   // the dimension being placed on a circle / arc: the other of radius / diameter   // the last dimension menu (kept till the next: scripts trigger it)
+    int m_dimensionEdge = 0;   // 0 automatic, 1 centre, 2 tangent close, 3 tangent far
     std::vector<std::pair<size_t, std::string>> m_labelOf;   // overlay text index -> dimension id
     std::vector<std::pair<size_t, std::string>> m_glyphOf;   // overlay text index -> constraint id
     QLineEdit* m_editor = nullptr;

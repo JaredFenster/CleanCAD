@@ -1713,9 +1713,10 @@ Json SketchEditor::inspect() const
         double u, v;
         Json dim;
         sk::Dimension probe;
-        if (toSketch(m_cursor, u, v) && buildDimension(u, v, dim, probe))
+        if (const sk::Sketch* s = shown(); s && toSketch(m_cursor, u, v) && buildDimension(u, v, dim, probe))
             j["dimension_preview"] = {{"type", dim.value("type", "")}, {"orient", dim.value("orient", "aligned")},
-                                      {"refs", dim.value("refs", Json::array())}};
+                                      {"refs", dim.value("refs", Json::array())},
+                                      {"edge", dim.value("edge", "")}, {"value", sk::measure(*s, probe)}};
     }
     // The Project tool: its picks, and the curves its preview shows (each as points along it).
     j["project_picks"] = m_projPicks;
@@ -2592,9 +2593,10 @@ void SketchEditor::rebuildOverlay()
                     };
                     auto rad = [&](const std::string& id) {
                         const sk::Curve* c = roundOf(id);
-                        if (!c || d.edge != 2)
+                        if (!c || (d.edge != 2 && d.edge != 3))
                             return 0.0;
-                        return c->type == sk::CurveType::Circle ? c->radius : sk::arcShape(*s, *c).r;
+                        const double r = c->type == sk::CurveType::Circle ? c->radius : sk::arcShape(*s, *c).r;
+                        return d.edge == 3 ? -r : r;   // the far witness is opposite the other reference
                     };
                     const sk::Curve* ln = lineOf(d.refs[0]) ? lineOf(d.refs[0]) : lineOf(d.refs[1]);
                     if (ln) {
@@ -2605,7 +2607,9 @@ void SketchEditor::rebuildOverlay()
                         q = {a.first + t * lx, a.second + t * ly};
                         const double dx = q.first - c.first, dy = q.second - c.second, dl = std::hypot(dx, dy);
                         const double r = rad(other);
-                        p = dl > 1e-12 ? std::pair<double, double>{c.first + dx / dl * r, c.second + dy / dl * r} : c;
+                        const double f = d.flip < 0 ? -1 : 1;
+                        p = dl > 1e-12 ? std::pair<double, double>{c.first + dx / dl * r, c.second + dy / dl * r}
+                                       : std::pair<double, double>{c.first + ly / ll * f * r, c.second - lx / ll * f * r};
                         lineAt[1] = ln;
                     } else {
                         const auto c0 = centre(d.refs[0]), c1 = centre(d.refs[1]);
@@ -2613,8 +2617,11 @@ void SketchEditor::rebuildOverlay()
                         // One circle in the other (concentric: no way from centre to centre): across
                         // the gap between their rims, on the side the value is.
                         const bool nested = d.edge == 2 && (d.side == -2 || std::hypot(dx, dy) < 1e-9);
-                        if (nested && std::hypot(dx, dy) < 1e-9)
+                        if ((nested || d.edge == 3) && std::hypot(dx, dy) < 1e-9) {
                             dx = u - c0.first, dy = v - c0.second;
+                            if (std::hypot(dx, dy) < 1e-9)
+                                dx = 1;
+                        }
                         if (d.orient == sk::Orientation::Horizontal)
                             dx = dx >= 0 ? 1 : -1, dy = 0;
                         else if (d.orient == sk::Orientation::Vertical)
@@ -6600,7 +6607,7 @@ void SketchEditor::dimensionPick(const Hit& h, QPointF logical)
     }
     if (m_picks.empty()) {
         m_radialSwap = false;   // a new dimension: the usual kind first
-        m_edgeTangent = false;
+        m_dimensionEdge = 0;
         m_magicPoint.clear();
         m_magicDir = -1;
     }
@@ -6911,7 +6918,7 @@ bool SketchEditor::buildDimension(double u, double v, Json& dim, sk::Dimension& 
             }
         }
         // A circle / arc picked (not its centre point): it stays in the dimension, measured from
-        // its centre or (right-click: Tangent) its edge; two on one centre keep the radial gap.
+        // its centre, close tangent or far tangent; two on one centre default to the radial gap.
         auto round = [](const sk::Curve* c) {
             return c && (c->type == sk::CurveType::Circle || c->type == sk::CurveType::Arc);
         };
@@ -6931,15 +6938,15 @@ bool SketchEditor::buildDimension(double u, double v, Json& dim, sk::Dimension& 
             rb = b.id;
             dim.erase("orient");
             probe.orient = sk::Orientation::Aligned;
-            dim["edge"] = "tangent";
-            probe.edge = 2;
+            probe.edge = m_dimensionEdge ? m_dimensionEdge : 2;
+            dim["edge"] = probe.edge == 1 ? "center" : probe.edge == 3 ? "tangent_far" : "tangent";
         } else if (dim["type"] == "distance" && (round(ca) || round(cb))) {
             if (round(ca))
                 ra = a.id;
             if (round(cb))
                 rb = b.id;
-            dim["edge"] = m_edgeTangent ? "tangent" : "center";
-            probe.edge = m_edgeTangent ? 2 : 1;
+            probe.edge = m_dimensionEdge ? m_dimensionEdge : 1;
+            dim["edge"] = probe.edge == 1 ? "center" : probe.edge == 3 ? "tangent_far" : "tangent";
         }
         dim["refs"] = Json::array({ra, rb});
         probe.refs = {ra, rb};
@@ -7736,7 +7743,8 @@ void SketchEditor::dimensionMenu(const std::string& id, QPoint global)
             };
         };
         radio(g, tr("&Center"), dim->edge == 1, edge(1, "center"));
-        radio(g, tr("&Tangent"), dim->edge == 2, edge(2, "tangent"));
+        radio(g, tr("Tangent C&lose"), dim->edge == 2, edge(2, "tangent"));
+        radio(g, tr("Tangent &Far"), dim->edge == 3, edge(3, "tangent_far"));
     }
     if (radial) {
         auto* g = new QActionGroup(menu);
