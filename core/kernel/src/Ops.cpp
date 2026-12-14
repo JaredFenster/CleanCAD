@@ -15,12 +15,17 @@
 #include <TopoDS_Edge.hxx>
 #include <cmath>
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <map>
 #include <BOPAlgo_GlueEnum.hxx>
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
+#include <BRepAlgoAPI_Splitter.hxx>
+#include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_Copy.hxx>
+#include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakeSolid.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepCheck_ListOfStatus.hxx>
@@ -29,6 +34,8 @@
 #include <BRepLib.hxx>
 #include <BRepTools.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
+#include <BRepPrimAPI_MakeBox.hxx>
+#include <Geom_OffsetSurface.hxx>
 #include <GProp_GProps.hxx>
 #include <BRepFilletAPI_MakeChamfer.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
@@ -394,10 +401,183 @@ std::string offsetFailure(BRepOffset_Error error)
     }
 }
 
-// A shell with open planar faces when the thick-solid algorithm can't join its rims: the body
-// offset by the thickness (inside: the void; outside: the grown body), minus the other, minus a
-// prism through each removed (planar) face for the opening. Faces are named from their
-// originals (offset faces generated from them).
+struct ShellOpening {
+    gp_Pln end;
+    TopTools_IndexedMapOfShape caps;
+};
+
+// Re-trim the wall support, not an extrusion of the cap outline. Offset spline
+// surfaces retain the original fillet's parameter domain, although the closed
+// offset trims the face short of the opening. BRepLib::ExtendFace does not handle
+// Geom_OffsetSurface; use its existing support without approximating that surface.
+TopoDS_Face shellWallSupport(const TopoDS_Face& face, const std::array<bool, 4>& expand, double length)
+{
+    const auto surface = BRep_Tool::Surface(face);
+    if (surface->IsKind(STANDARD_TYPE(Geom_OffsetSurface))) {
+        double a, b, c, d;
+        surface->Bounds(a, b, c, d);
+        if (Precision::IsInfinite(a) || Precision::IsInfinite(b) ||
+            Precision::IsInfinite(c) || Precision::IsInfinite(d))
+            throw KernelError("Shell cannot extend this offset wall to the opening plane");
+        auto result = BRepBuilderAPI_MakeFace(surface, a, b, c, d, BRep_Tool::Tolerance(face)).Face();
+        result.Orientation(face.Orientation());
+        return result;
+    }
+    // ExtendFace may modify bounded geometry. Never give it a surface shared
+    // with the original or the closed offset.
+    BRepBuilderAPI_Copy copy(face, true, false);
+    TopoDS_Face result;
+    BRepLib::ExtendFace(TopoDS::Face(copy.Shape()), length, expand[0], expand[1], expand[2], expand[3], result);
+    return result;
+}
+
+TopoDS_Shape shellCommon(const TopoDS_Shape& a, const TopoDS_Shape& b)
+{
+    BRepAlgoAPI_Common common;
+    common.SetArguments(listOf({a}));
+    common.SetTools(listOf({b}));
+    common.SetNonDestructive(true);
+    common.SetFuzzyValue(1e-5);
+    common.Build();
+    if (!common.IsDone() || common.HasErrors())
+        throw KernelError("Shell could not intersect the offset walls at an opening");
+    return common.Shape();
+}
+
+// Partition only the thin band between the offset cap and the selected opening
+// plane. The cells incident to the cap are the continuing cavity. Their sides
+// come from the actual wall surfaces; the box merely bounds the intersection.
+TopTools_ListOfShape shellOpeningCells(const TopoDS_Shape& big, const TopoDS_Shape& small,
+                                      const std::vector<ShellOpening>& openings, double thickness,
+                                      std::vector<std::pair<TopoDS_Shape, TopoDS_Shape>>& wallImages)
+{
+    TopTools_ListOfShape cells;
+    TopTools_IndexedMapOfShape faces, allCaps;
+    TopExp::MapShapes(small, TopAbs_FACE, faces);
+    for (const auto& opening : openings)
+        for (int i = 1; i <= opening.caps.Extent(); ++i)
+            allCaps.Add(opening.caps(i));
+    TopTools_IndexedDataMapOfShapeListOfShape neighbours;
+    TopExp::MapShapesAndAncestors(small, TopAbs_EDGE, TopAbs_FACE, neighbours);
+    Bnd_Box bounds;
+    BRepBndLib::Add(big, bounds);
+    const auto lo = bounds.CornerMin(), hi = bounds.CornerMax();
+    const gp_Pnt centre((lo.XYZ() + hi.XYZ()) * .5);
+    const double radius = lo.Distance(hi) + thickness;
+    BRep_Builder builder;
+    for (const auto& opening : openings) {
+        const gp_Dir normal = opening.end.Axis().Direction();
+        std::map<int, std::array<bool, 4>> expansions;
+        std::vector<std::pair<TopoDS_Shape, TopoDS_Shape>> tangentRims;
+        TopoDS_Compound seed;
+        builder.MakeCompound(seed);
+        for (int i = 1; i <= opening.caps.Extent(); ++i) {
+            builder.Add(seed, opening.caps(i));
+            for (TopExp_Explorer e(opening.caps(i), TopAbs_EDGE); e.More(); e.Next())
+                for (const auto& f : neighbours.FindFromKey(e.Current())) {
+                    if (allCaps.Contains(f))
+                        continue;
+                    const auto face = TopoDS::Face(f);
+                    double a, b, u0, u1, v0, v1;
+                    auto curve = BRep_Tool::CurveOnSurface(TopoDS::Edge(e.Current()), face, a, b);
+                    if (curve.IsNull())
+                        throw KernelError("Shell lost an offset wall's boundary curve");
+                    const auto uv = curve->Value((a + b) * .5);
+                    gp_Pnt p;
+                    gp_Vec du, dv;
+                    BRep_Tool::Surface(face)->D1(uv.X(), uv.Y(), p, du, dv);
+                    const auto wallNormal = du.Crossed(dv);
+                    if (wallNormal.SquareMagnitude() > 1e-20 &&
+                        std::abs(gp_Dir(wallNormal).Dot(normal)) > 1 - 1e-8) {
+                        // At a tangent cap/fillet join the wall support turns
+                        // away from the opening plane. Close that wall's end
+                        // along its normal, joining its two boundary curves.
+                        // This is a rim face, not a prism through the cap.
+                        tangentRims.emplace_back(f, BRepPrimAPI_MakePrism(e.Current(), gp_Vec(normal) * thickness).Shape());
+                        continue;
+                    }
+                    BRepTools::UVBounds(face, u0, u1, v0, v1);
+                    const double u = du.Dot(gp_Vec(normal)) * (u1 - u0);
+                    const double v = dv.Dot(gp_Vec(normal)) * (v1 - v0);
+                    auto& expand = expansions[faces.FindIndex(face)];
+                    if (std::abs(u) > .1 * std::abs(v)) expand[u > 0 ? 1 : 0] = true;
+                    if (std::abs(v) > .1 * std::abs(u)) expand[v > 0 ? 3 : 2] = true;
+                }
+        }
+        const gp_Vec n(normal), x(opening.end.XAxis().Direction()), y(opening.end.YAxis().Direction());
+        const gp_Pnt projected = centre.Translated(-n * gp_Vec(opening.end.Location(), centre).Dot(n));
+        const gp_Pnt origin = projected.Translated(-n * thickness - (x + y) * radius);
+        const auto band = BRepPrimAPI_MakeBox(gp_Ax2(origin, normal, opening.end.XAxis().Direction()),
+                                             2 * radius, 2 * radius, thickness).Shape();
+        const auto domain = shellCommon(big, band);
+        TopTools_ListOfShape tools;
+        std::vector<std::pair<TopoDS_Shape, TopoDS_Shape>> clipped;
+        for (const auto& [source, rim] : tangentRims)
+            for (TopExp_Explorer f(rim, TopAbs_FACE); f.More(); f.Next()) {
+                tools.Append(f.Current());
+                clipped.emplace_back(source, f.Current());
+            }
+        for (int i = 1; i <= faces.Extent(); ++i) {
+            if (allCaps.Contains(faces(i)))
+                continue;
+            auto face = TopoDS::Face(faces(i));
+            if (const auto found = expansions.find(i); found != expansions.end())
+                face = shellWallSupport(face, found->second, thickness * 2);
+            const auto local = shellCommon(face, band);
+            for (TopExp_Explorer f(local, TopAbs_FACE); f.More(); f.Next()) {
+                tools.Append(f.Current());
+                clipped.emplace_back(faces(i), f.Current());
+            }
+        }
+        BRepAlgoAPI_Splitter split;
+        split.SetArguments(listOf({domain}));
+        split.SetTools(tools);
+        split.SetNonDestructive(true);
+        split.SetFuzzyValue(1e-5);
+        split.Build();
+        if (!split.IsDone() || split.HasErrors())
+            throw KernelError("Shell could not join the offset walls at an opening");
+        double covered = 0;
+        TopTools_IndexedMapOfShape cellFaces;
+        for (TopExp_Explorer s(split.Shape(), TopAbs_SOLID); s.More(); s.Next()) {
+            GProp_GProps overlap;
+            BRepGProp::SurfaceProperties(shellCommon(s.Current(), seed), overlap);
+            if (overlap.Mass() <= 1e-7)
+                continue;
+            bool reachesOpening = false;
+            for (TopExp_Explorer f(s.Current(), TopAbs_FACE); f.More(); f.Next()) {
+                BRepAdaptor_Surface surface(TopoDS::Face(f.Current()));
+                if (surface.GetType() != GeomAbs_Plane ||
+                    std::abs(surface.Plane().Axis().Direction().Dot(normal)) < 1 - 1e-8 ||
+                    opening.end.Distance(surface.Plane().Location()) > 1e-5)
+                    continue;
+                GProp_GProps area;
+                BRepGProp::SurfaceProperties(f.Current(), area);
+                reachesOpening = reachesOpening || area.Mass() > 1e-7;
+            }
+            if (!reachesOpening)
+                throw KernelError("Shell's offset walls do not reach the selected opening plane");
+            covered += overlap.Mass();
+            checkValid(s.Current(), "shell opening");
+            cells.Append(s.Current());
+            TopExp::MapShapes(s.Current(), TopAbs_FACE, cellFaces);
+        }
+        GProp_GProps seedArea;
+        BRepGProp::SurfaceProperties(seed, seedArea);
+        if (std::abs(covered - seedArea.Mass()) > 1e-5 * std::max(1., seedArea.Mass()))
+            throw KernelError("Shell could not continue the whole opening through its offset walls");
+        for (const auto& [source, clip] : clipped) {
+            if (cellFaces.Contains(clip)) wallImages.emplace_back(source, clip);
+            for (const auto& image : split.Modified(clip))
+                if (cellFaces.Contains(image)) wallImages.emplace_back(source, image);
+        }
+    }
+    return cells;
+}
+
+// Build the closed offset cavity, then open it at the selected planes using
+// continued wall surfaces. Straight prisms of offset caps change tapered wall
+// thickness at the rims and must not be used as the opening's boundary.
 OpResult shellByCut(const TopoDS_Shape& shape, const TopTools_ListOfShape& remove, double t, GeomAbs_JoinType join,
                     bool intersect)
 {
@@ -424,8 +604,7 @@ OpResult shellByCut(const TopoDS_Shape& shape, const TopTools_ListOfShape& remov
     const TopoDS_Shape small = inside ? TopoDS_Shape(offsetSolid) : shape;
     TopTools_IndexedMapOfShape offsetFaces;
     TopExp::MapShapes(offsetSolid, TopAbs_FACE, offsetFaces);
-    TopTools_ListOfShape tools;
-    tools.Append(small);
+    std::vector<ShellOpening> openingGroups;
     for (const TopoDS_Shape& f : remove) {
         const TopoDS_Face face = TopoDS::Face(f);
         BRepAdaptor_Surface su(face);
@@ -450,21 +629,44 @@ OpResult shellByCut(const TopoDS_Shape& shape, const TopTools_ListOfShape& remov
         } else {
             openings.Add(face);
         }
-        // Intersections can split one cap into several faces; open every piece.
+        const gp_Pnt end = su.Plane().Location().Translated(gp_Vec(n) * (inside ? 0 : -t));
+        auto group = std::find_if(openingGroups.begin(), openingGroups.end(), [&](const ShellOpening& g) {
+            return g.end.Axis().Direction().Dot(n) > 1 - 1e-10 && g.end.Distance(end) < 1e-7;
+        });
+        if (group == openingGroups.end()) {
+            openingGroups.push_back({gp_Pln(end, n), {}});
+            group = std::prev(openingGroups.end());
+        }
         for (int i = 1; i <= openings.Extent(); ++i)
-            tools.Append(BRepPrimAPI_MakePrism(openings(i), gp_Vec(n) * (std::abs(t) * 1.5 + 1e-3)).Shape());
+            group->caps.Add(openings(i));
     }
+    std::vector<std::pair<TopoDS_Shape, TopoDS_Shape>> wallImages;
+    const auto tools = shellOpeningCells(big, small, openingGroups, std::abs(t), wallImages);
+    // Keep each boolean's input geometry intact: these surfaces are shared
+    // with both the offset and the intersection cells.
+    BRepAlgoAPI_Cut hollow;
+    hollow.SetArguments(listOf({big}));
+    hollow.SetTools(listOf({small}));
+    hollow.SetNonDestructive(true);
+    hollow.Build();
+    if (!hollow.IsDone() || hollow.HasErrors())
+        throw KernelError("Shell could not build the closed offset cavity");
     BRepAlgoAPI_Cut cut;
     TopTools_ListOfShape args;
-    args.Append(big);
+    args.Append(hollow.Shape());
     cut.SetArguments(args);
     cut.SetTools(tools);
+    cut.SetNonDestructive(true);
     cut.Build();
     if (!cut.IsDone() || cut.HasErrors())
         throw KernelError("the shell can't be built (its opening failed)");
     OpResult r;
     r.shape = cut.Shape();
     checkValid(r.shape, "the shell");
+    TopTools_IndexedMapOfShape solids;
+    TopExp::MapShapes(r.shape, TopAbs_SOLID, solids);
+    if (solids.Extent() != 1)
+        throw KernelError("Shell's openings do not form one connected solid");
     if (std::abs(volumeOf(r.shape)) < 1e-9)
         throw KernelError("the shell left nothing (too thick?)");
     // Names: each original face to what it became, and to its offset's piece.
@@ -474,11 +676,15 @@ OpResult shellByCut(const TopoDS_Shape& shape, const TopTools_ListOfShape& remov
     Handle(BRepTools_History) h = new BRepTools_History();
     auto images = [&](const TopoDS_Shape& s) {
         TopTools_ListOfShape out;
-        const TopTools_ListOfShape& m = cut.Modified(s);
-        if (!m.IsEmpty())
-            out = m;
-        else if (resFaces.Contains(s))
-            out.Append(s);
+        auto append = [&](const TopoDS_Shape& image) {
+            for (const auto& m : cut.Modified(image))
+                if (resFaces.Contains(m)) out.Append(m);
+            if (resFaces.Contains(image)) out.Append(image);
+        };
+        append(s);
+        for (const auto& m : hollow.Modified(s)) append(m);
+        for (const auto& [source, image] : wallImages)
+            if (source.IsSame(s)) append(image);
         return out;
     };
     for (int i = 1; i <= inFaces.Extent(); ++i) {

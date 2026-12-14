@@ -405,7 +405,7 @@ KeyPart keyPart(const FeatureDef& f)
     if (f.type == "tendon") h.str("miter-tubes-v2");   // rebuild envelopes saved by the old round-corner kernel path
     if (usesLoftNetwork(f)) h.str("gordon-network-v1"); // do not reuse saved boundary-fill surfaces
     if (f.type == "surface_stitch") h.str("separate-stitched-regions-v1");
-    if (f.type == "shell") h.str("split-c0-offset-faces-v1");
+    if (f.type == "shell") h.str("offset-wall-openings-v2"); // rebuild saved straight-prism rims
     h.str(f.component);
     h.u64(fastHash(f.data.dump()));
     k.hash = h.h;
@@ -468,7 +468,7 @@ uint64_t legacyFeatureKey(uint64_t prevKey, const FeatureDef& f, const Parameter
     if (f.type == "tendon") h.str("miter-tubes-v2");
     if (usesLoftNetwork(f)) h.str("gordon-network-v1");
     if (f.type == "surface_stitch") h.str("separate-stitched-regions-v1");
-    if (f.type == "shell") h.str("split-c0-offset-faces-v1");
+    if (f.type == "shell") h.str("offset-wall-openings-v2");
     h.str(f.component);
     h.str(f.data.dump());
     hashValues(h, expressionNames(f), values);
