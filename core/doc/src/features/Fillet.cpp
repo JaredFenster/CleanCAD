@@ -180,8 +180,11 @@ struct EdgeFit {
 EdgeFit fitOf(const Topology& t, int edge, const std::function<double(double wedge)>& capOf)
 {
     EdgeFit fit;
-    const auto& fs = t.edgeFaces[size_t(edge)];
-    if (fs.size() != 2 || fs[0] == fs[1])
+    // A periodic face can occur twice along its seam.
+    const auto& adjacent = t.edgeFaces[size_t(edge)];
+    const std::set<int> unique(adjacent.begin(), adjacent.end());
+    const std::vector<int> fs(unique.begin(), unique.end());
+    if (fs.size() != 2)
         return fit;
     const TopoDS_Edge e = TopoDS::Edge(t.edges(edge + 1));
     if (BRep_Tool::Degenerated(e))
@@ -276,6 +279,8 @@ std::string degText(double rad)
         const EdgeFit fit = fitOf(t, edge, [&](double w) { return 1.2 * r / std::tan(std::max(w, 1e-4) / 2); });
         if (!fit.known)
             continue;
+        if (fit.wedge >= kPi - 1e-6)
+            throw FeatureError("The faces are already tangent along this edge. Pick a sharp edge to round.");
         const double setback = r / std::tan(std::max(fit.wedge, 1e-4) / 2);
         const double ratio = setback / std::max(fit.room, 1e-9);
         if (worst.edge < 0 || ratio > worst.ratio)

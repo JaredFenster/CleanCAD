@@ -1,4 +1,4 @@
-"""A midline closes a profile that's open without it, and splits none that's closed."""
+"""A midline closes a profile that's open without it, and partitions closed regions."""
 import math
 
 import pytest
@@ -34,17 +34,98 @@ def test_a_midline_closes_it_and_it_revolves():
     assert d.bodies[0]["volume"] == pytest.approx(expected, rel=1e-3)
 
 
-def test_a_midline_through_a_closed_shape_leaves_it_whole():
+def test_a_midline_partitions_a_closed_shape():
     d = cc.Design("Sym")
     s = d.sketch("sk", "XY")
     s.rect_center((0, 0), 60, 40)
     m = s.line((0, -30), (0, 30))
     s.midline(m)
     profiles = s.profiles()
-    assert len(profiles) == 1, profiles
-    assert profiles[0]["area"] == pytest.approx(60 * 40, rel=1e-6)
+    assert [p["area"] for p in profiles] == pytest.approx([30 * 40, 30 * 40])
     d.extrude("E", s, 5)
     assert d.bodies[0]["volume"] == pytest.approx(60 * 40 * 5, rel=1e-6)
+    assert d.bodies[0]["edges"] == 12
+
+
+@pytest.mark.parametrize("plane, flip", [("XY", False), ("XZ", True), ("YZ", False)])
+@pytest.mark.parametrize("midline", [True, False])
+def test_line_ending_inside_a_region_leaves_no_extruded_wall(plane, flip, midline):
+    d = cc.Design("Stub", show=False)
+    s = d.sketch("S", plane)
+    s.rect((0, -10), (64, 10))
+    line = s.line((0, 0), (48, 0))
+    if midline:
+        s.midline(line)
+    assert len(s.profiles()) == 1
+    d.extrude("Block", s, 5, flip=flip)
+    assert not d.errors, d.errors
+    assert d.volume() == pytest.approx(64 * 20 * 5)
+    assert (len(d.faces()), len(d.edges(seams=True))) == (6, 12)
+    assert all(len(e["faces"]) == 2 for e in d.edges())
+    assert str(line) not in d._feature("Block")["data"]["profiles"]["regions"][0]["curves"]
+
+
+@pytest.mark.parametrize("selection", ["outside", "inside", "both"])
+def test_centerline_from_perimeter_into_slot_is_not_a_seam(selection, tmp_path):
+    # The segment to the slot and the piece inside it each have the same
+    # region on both sides. Both used to leave edges across the end faces.
+    d = cc.Design("Slot bridge", show=False)
+    s = d.sketch("S", "XY")
+    s.rect((0, -10), (64, 10))
+    s.slot((32, 0), (48, 0), width=8)
+    axis = s.line((0, 0), (48, 0))
+    s.midline(axis)
+    assert len(s.profiles()) == 2
+    slot = 16 * 8 + math.pi * 4**2
+    area, faces, edges, picks = {
+        "outside": (64 * 20 - slot, 10, 24, [(14, 6)]),
+        "inside": (slot, 6, 12, [(43, 0)]),
+        "both": (64 * 20, 6, 12, [(14, 6), (43, 0)]),
+    }[selection]
+    d.extrude("Plate", s, 5, profiles=picks)
+    assert not d.errors, d.errors
+    assert all(str(axis) not in r["curves"] for r in d._feature("Plate")["data"]["profiles"]["regions"])
+    path = tmp_path / "plate.ccd"
+    d.save(str(path))
+    for part in (d, cc.open(str(path), show=False)):
+        assert not part.errors
+        assert len(part.bodies) == 1
+        assert part.volume() == pytest.approx(area * 5)
+        assert (len(part.faces()), len(part.edges(seams=True))) == (faces, edges)
+        assert all(len(e["faces"]) == 2 for e in part.edges())
+    if selection == "both":
+        d.fillet("Corners", d.edges().parallel("Z"), 2)
+        assert not d.errors
+        assert d.volume() == pytest.approx((area - (4 - math.pi) * 2**2) * 5)
+
+
+def test_midline_which_really_separates_two_cells_still_bounds_a_half():
+    d = cc.Design("Half", show=False)
+    s = d.sketch("S", "XY")
+    s.rect((0, -10), (64, 10))
+    axis = s.line((0, 0), (64, 0))
+    s.midline(axis)
+    # The short branch should not interrupt the actual dividing line.
+    s.midline(s.line((20, 0), (20, 4)))
+    assert len(s.profiles()) == 2
+    d.extrude("Half", s, 5, profiles=[(14, 6)])
+    assert not d.errors, d.errors
+    assert str(axis) in d._feature("Half")["data"]["profiles"]["regions"][0]["curves"]
+    assert d.volume() == pytest.approx(64 * 10 * 5)
+    assert (len(d.faces()), len(d.edges(seams=True))) == (6, 12)
+
+
+def test_crossed_midlines_split_a_circle_for_a_single_quadrant_extrusion():
+    d = cc.Design("Quadrant")
+    s = d.sketch("sk", "XY")
+    s.circle((0, 0), r=10)
+    s.midline(s.line((-12, 0), (12, 0)))
+    s.midline(s.line((0, -12), (0, 12)))
+    s.construction(s.line((-10, -10), (10, 10)))
+    assert [p["area"] for p in s.profiles()] == pytest.approx([25 * math.pi] * 4)
+    d.extrude("Quarter", s, 4, profiles=[(3, 4)])
+    assert not d.errors
+    assert d.bodies[0]["volume"] == pytest.approx(100 * math.pi, rel=1e-6)
 
 
 def test_a_plain_construction_line_still_closes_nothing():

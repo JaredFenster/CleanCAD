@@ -98,7 +98,7 @@ uint64_t MeshDiskCache::key(const TopoDS_Shape& shape, const TessellationParams&
     const std::string bytes = ss.str();
     uint64_t h = fnv1a(bytes.data(), bytes.size());
     // The last: how tessellate() goes about it; a change there means the old meshes aren't what it would make now.
-    const double p[4] = {params.linearDeflection, params.angularDeflection, params.relativeDeflection, 4.0};   // 4: preserve tangent fillet boundaries
+    const double p[4] = {params.linearDeflection, params.angularDeflection, params.relativeDeflection, 5.0};   // 5: keep closed rings between tangent spline faces
     h = fnv1a(reinterpret_cast<const char*>(p), sizeof(p), h);
     return h;
 }

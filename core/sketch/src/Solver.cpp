@@ -134,7 +134,11 @@ double sgn(double v) { return v < 0 ? -1.0 : 1.0; }
 
 struct Equation {
     std::vector<int> vars;          // local slot -> global variable, or -1 (a constant)
-    std::vector<double> consts;     // values of constant slots
+    std::vector<double> consts;     // constant value, or base coordinate for a shared translation
+    double value(size_t i, const std::vector<double>& x) const
+    {
+        return vars[i] < 0 ? consts[i] : consts[i] + x[size_t(vars[i])];
+    }
     std::function<J(const Locals&)> f;
     int owner = -1;                 // index into System::owners; -1: built in (arc radius)
 };
@@ -150,6 +154,7 @@ public:
     // Points joined by coincident / concentric constraints share one group.
     std::vector<int> parent;
     std::vector<int> groupVar;              // per group root: index of x (y = x + 1), -1 if fixed
+    int translationVar = -1;   // shared dx, dy for a rigid selection
     std::vector<D2> groupPos;
     std::vector<bool> groupFixed;
     std::unordered_map<std::string, int> radiusVar;   // circle id -> variable (absent: fixed)
@@ -223,8 +228,9 @@ public:
         const D2 p = sys.groupPos[size_t(g)];
         e.vars.push_back(v);
         e.vars.push_back(v >= 0 ? v + 1 : -1);
-        e.consts.push_back(p.x);
-        e.consts.push_back(p.y);
+        const bool relative = v < 0 || v == sys.translationVar;
+        e.consts.push_back(relative ? p.x : 0.);
+        e.consts.push_back(relative ? p.y : 0.);
         return slot;
     }
     struct Circ {
@@ -240,7 +246,7 @@ public:
             out.r = int(e.vars.size());
             auto it = sys.radiusVar.find(c.id);
             e.vars.push_back(it == sys.radiusVar.end() ? -1 : it->second);
-            e.consts.push_back(c.radius);
+            e.consts.push_back(it == sys.radiusVar.end() ? c.radius : 0.);
         }
         return out;
     }
@@ -253,7 +259,7 @@ public:
     {
         const int slot = int(e.vars.size());
         e.vars.push_back(globalVar);
-        e.consts.push_back(sys.x[size_t(globalVar)]);
+        e.consts.push_back(0.);
         return slot;
     }
     // A circle's radius / an ellipse's minor radius.
@@ -262,7 +268,7 @@ public:
         const int slot = int(e.vars.size());
         auto it = sys.radiusVar.find(c.id);
         e.vars.push_back(it == sys.radiusVar.end() ? -1 : it->second);
-        e.consts.push_back(c.radius);
+        e.consts.push_back(it == sys.radiusVar.end() ? c.radius : 0.);
         return slot;
     }
     std::vector<int> pts(const std::vector<std::string>& ids)
@@ -271,6 +277,24 @@ public:
         for (const auto& id : ids)
             out.push_back(pt(id));
         return out;
+    }
+
+    // A shared endpoint has two parallel solutions. Once the curves are
+    // tangent, preserve which way each leaves the joint. A cross product
+    // alone also vanishes when one of the two curves doubles back.
+    void tangent(std::function<V2(const Locals&)> a, std::function<V2(const Locals&)> b)
+    {
+        g_n = 0;
+        Locals initial;
+        for (size_t i = 0; i < e.vars.size(); ++i)
+            initial.emplace_back(e.value(i, sys.x));
+        const double alignment = dot(unit(a(initial)), unit(b(initial))).v;
+        add([=](const Locals& L) {
+            const auto u = a(L), v = b(L);
+            if (std::abs(alignment) < 1.0 - 1e-6)   // new, not yet tangent
+                return cross(unit(u), unit(v));
+            return atan2(cross(u, v), dot(u, v) * J(sgn(alignment)));
+        });
     }
 
     void add(std::function<J(const Locals&)> f)
@@ -466,7 +490,7 @@ void System::build()
     std::vector<bool> fixedPt(s.points.size());
     for (size_t i = 0; i < s.points.size(); ++i)
         fixedPt[i] = s.points[i].fixed;
-    std::set<std::string> fixedRadius;
+    std::set<std::string> fixedRadius(opt.fixedRadii.begin(), opt.fixedRadii.end());
     for (const Curve& c : s.curves)
         if (c.fixedRadius)
             fixedRadius.insert(c.id);
@@ -551,6 +575,21 @@ void System::build()
         }
     }
 
+    // Keep distinct points distinct, but give the whole selection only two
+    // variables. Coincident partners inherit the same motion through their
+    // group root. A fixed member rules out translation of the entire set.
+    std::vector<bool> translating;
+    bool pinned = false;
+    if (opt.translateTogether && !opt.drag.empty()) {
+        translating.resize(np);
+        for (const auto& target : opt.drag)
+            if (isPoint(target.point)) {
+                const int g = group(target.point);
+                translating[size_t(g)] = true;
+                pinned = pinned || fixedBy[size_t(g)] >= 0;
+            }
+    }
+
     // Group positions and variables. A free group starts at its members' mean.
     groupVar.assign(np, -1);
     groupPos.assign(np, {0, 0});
@@ -572,9 +611,21 @@ void System::build()
         } else {
             groupPos[r].x /= count[r];
             groupPos[r].y /= count[r];
-            groupVar[r] = int(x.size());
-            x.push_back(groupPos[r].x);
-            x.push_back(groupPos[r].y);
+            if (!translating.empty() && translating[r]) {
+                if (pinned) {
+                    groupFixed[r] = true;
+                    continue;
+                }
+                if (translationVar < 0) {
+                    translationVar = int(x.size());
+                    x.insert(x.end(), {0., 0.});
+                }
+                groupVar[r] = translationVar;
+            } else {
+                groupVar[r] = int(x.size());
+                x.push_back(groupPos[r].x);
+                x.push_back(groupPos[r].y);
+            }
         }
     }
     // Two fixed points joined by a coincident constraint must already agree.
@@ -707,7 +758,7 @@ bool System::tangentAtSharedEnd(const Curve& c0, const Curve& c1, int owner, boo
             if (!tangentToo) {
                 EqB b(*this, owner);
                 const EndInfo e0 = endInfo(*this, b, c0, i0 == 0), e1 = endInfo(*this, b, c1, i1 == 0);
-                b.add([=](const Locals& L) { return cross(unit(e0.tangent(L)), unit(e1.tangent(L))); });
+                b.tangent(e0.tangent, e1.tangent);
             }
             if (curvature) {
                 EqB b(*this, owner);
@@ -965,15 +1016,44 @@ void System::addConstraint(Constraint& k, int owner)
                     if (shared.empty() && ((q.refs[0] == *p && q.refs[1] == c0->id) || (q.refs[1] == *p && q.refs[0] == c0->id)))
                         shared = *p;
             }
+        // A fixed line end exactly on a fixed circle is already a contact,
+        // even if the sketch has no explicit point-on-circle constraint.
+        // The distance equation has zero derivative here. During a drag use
+        // the perpendicular radius instead, so a sideways pull just slides.
+        if (shared.empty() && !opt.drag.empty() && c1->type == CurveType::Line &&
+            c0->type == CurveType::Circle && groupFixed[size_t(group(c0->center))]) {
+            const bool sized = !radiusVar.count(c0->id) ||
+                std::any_of(s.dimensions.begin(), s.dimensions.end(), [&](const Dimension& d) {
+                    return !d.driven && (d.type == DimensionType::Radius || d.type == DimensionType::Diameter) &&
+                           d.refs.size() == 1 && d.refs[0] == c0->id;
+                });
+            if (sized)
+                for (const auto* p : {&c1->a, &c1->b})
+                    if (groupFixed[size_t(group(*p))] &&
+                        std::abs(normd(posd(*p) - posd(c0->center)) - radiusd(*c0)) <= 1e-8)
+                        shared = *p;
+        }
         EqB b(*this, owner);
         if (!shared.empty()) {
             const int p = b.pt(shared), c = b.pt(c0->center);
             if (c1->type == CurveType::Line) {
                 const auto l = b.line(*c1);
-                b.add([=](const Locals& L) { return dot(unit(P(L, p) - P(L, c)), unit(P(L, l.b) - P(L, l.a))); });
+                const bool slide = !opt.drag.empty() && groupFixed[size_t(group(shared))] &&
+                                   groupFixed[size_t(group(c0->center))];
+                if (slide) {
+                    b.add([=](const Locals& L) {
+                        return dot(unit(P(L, p) - P(L, c)), P(L, l.b) - P(L, l.a));
+                    });
+                } else {
+                    b.tangent([=](const Locals& L) {
+                        const auto r = P(L, p) - P(L, c);
+                        return V2{-r.y, r.x};
+                    }, [=](const Locals& L) { return P(L, l.b) - P(L, l.a); });
+                }
             } else {
                 const int c2 = b.pt(c1->center);
-                b.add([=](const Locals& L) { return cross(unit(P(L, p) - P(L, c)), unit(P(L, p) - P(L, c2))); });
+                b.tangent([=](const Locals& L) { return P(L, p) - P(L, c); },
+                          [=](const Locals& L) { return P(L, p) - P(L, c2); });
             }
             return;
         }
@@ -1259,12 +1339,16 @@ void System::addDimension(Dimension& d, int owner)
         }
         const double sigma = d.flip < 0 ? -1.0 : 1.0;
         const bool flipSecond = std::abs(d.flip) == 2;
+        const bool bearing = d.flip == -1 && r[1] == kAxisX;
         b.add([=](const Locals& L) {
             const V2 u = dir0(L);
             V2 w = dir1(L);
             if (flipSecond)
                 w = {-w.x, -w.y};
-            return atan2(cross(u, w), dot(u, w)) * J(sigma) - J(v);
+            J error = atan2(cross(u, w), dot(u, w)) * J(sigma) - J(v);
+            if (bearing)
+                error.v = std::remainder(error.v, 2 * kPi);
+            return error;
         });
         return;
     }
@@ -1324,12 +1408,15 @@ void System::addDimension(Dimension& d, int owner)
                     const double across = ((a1.x - a0.x) * (q.y - a0.y) - (a1.y - a0.y) * (q.x - a0.x)) / ll * f;
                     d.side = across >= radiusd(curve(other)) ? 1 : -1;
                 }
+                const bool outer = d.side == Dimension::OutsideSpan;
                 const double sideSign = d.side < 0 ? -1.0 : 1.0;
                 const auto l = b.line(*ln);
                 b.add([=](const Locals& L) {
                     J dist = cross(unit(P(L, l.b) - P(L, l.a)), P(L, e.p) - P(L, l.a)) * J(f);
-                    if (tangent && e.round)
-                        dist = (dist - R(L, e.c)) * J(sideSign);
+                    if (tangent && e.round) {
+                        const J radius = R(L, e.c);
+                        dist = outer ? dist + radius : (dist - radius) * J(sideSign);
+                    }
                     return dist - J(v);
                 });
                 return;
@@ -1357,6 +1444,8 @@ void System::addDimension(Dimension& d, int owner)
                     r0 = R(L, e0.c);
                 if (tangent && e1.round)
                     r1 = R(L, e1.c);
+                if (side == Dimension::OutsideSpan)
+                    return dist + r0 + r1;
                 if (side == -2) {
                     const J big = r0.v > r1.v ? r0 : r1, small = r0.v > r1.v ? r1 : r0;
                     return big - dist - small;
@@ -1489,11 +1578,12 @@ struct Component {
     std::vector<int> eqs;       // equation indices
     std::vector<int> dragged;   // global x indices of dragged points (y = x + 1)
     std::vector<int> draggedRadii;   // ... and of dragged circles' radii
+    D2 dragOrigin{};            // first handle, before applying the cursor position
 };
 
 // Residuals and (optionally) the sparse Jacobian of a component's equations.
 void evaluate(const System& sys, const Component& c, const std::unordered_map<int, int>& col,
-              const std::vector<double>& xg, VectorXd& r, SpMat* jac)
+              const std::vector<double>& xg, VectorXd& r, SpMat* jac, bool keepZeros = false)
 {
     r.resize(Eigen::Index(c.eqs.size()));
     std::vector<Eigen::Triplet<double>> trip;
@@ -1505,18 +1595,15 @@ void evaluate(const System& sys, const Component& c, const std::unordered_map<in
         g_n = int(e.vars.size());
         L.assign(e.vars.size(), J());
         for (size_t i = 0; i < e.vars.size(); ++i) {
-            if (e.vars[i] >= 0) {
-                L[i].v = xg[size_t(e.vars[i])];
+            L[i].v = e.value(i, xg);
+            if (e.vars[i] >= 0)
                 L[i].d[i] = 1.0;
-            } else {
-                L[i].v = e.consts[i];
-            }
         }
         const J out = e.f(L);
         r[Eigen::Index(row)] = out.v;
         if (jac)
             for (size_t i = 0; i < e.vars.size(); ++i)
-                if (e.vars[i] >= 0 && out.d[i] != 0.0)
+                if (e.vars[i] >= 0 && (keepZeros || out.d[i] != 0.0))
                     trip.emplace_back(int(row), col.at(e.vars[i]), out.d[i]);
     }
     if (jac) {
@@ -1547,6 +1634,36 @@ bool newtonStep(const SpMat& Jm, const VectorXd& w, const VectorXd& r, VectorXd&
     return true;
 }
 
+// Project the two unit motions of a handle into the null space of the
+// constraints at the *solved* position. If the handle has one degree of
+// freedom, either nonzero column describes its track and the corresponding
+// motion of the rest of the sketch. Use the better-conditioned column.
+bool linearDrag(const SpMat& jac, int x, int y, D2 delta, VectorXd& track, double& distance)
+{
+    // Use the orthogonal complement of the rows directly. Squaring the
+    // condition number here loses accuracy near very short tangent lines.
+    const SpMat jt = jac.transpose();
+    Eigen::SparseQR<SpMat, Eigen::COLAMDOrdering<int>> qr;
+    qr.setPivotThreshold(1e-9);
+    qr.compute(jt);
+    if (qr.info() != Eigen::Success || qr.rank() == jac.cols())
+        return false;
+    MatrixXd axes = MatrixXd::Zero(jac.cols(), 2);
+    axes(x, 0) = axes(y, 1) = 1;
+    MatrixXd basis = qr.matrixQ().adjoint() * axes;
+    basis.topRows(qr.rank()).setZero();
+    const MatrixXd motion = qr.matrixQ() * basis;
+    const int k = motion(x, 0) >= motion(y, 1) ? 0 : 1;
+    const D2 direction{motion(x, k), motion(y, k)};
+    const double length = normd(direction);
+    const double det = motion(x, 0) * motion(y, 1) - motion(x, 1) * motion(y, 0);
+    if (length < 1e-8 || std::abs(det) > 1e-8 * length)
+        return false;
+    track = motion.col(k) / length;
+    distance = dotd(delta, direction) / length;
+    return track.allFinite() && std::isfinite(distance);
+}
+
 int solveComponent(System& sys, Component& c)
 {
     const SolveOptions& opt = sys.opt;
@@ -1569,45 +1686,104 @@ int solveComponent(System& sys, Component& c)
         for (Eigen::Index i = 0; i < n; ++i)
             xg[size_t(c.vars[size_t(i)])] = v[i];
     };
-    // Dragged coordinates start at the cursor and are the dearest to move: the constraints
-    // take them back only as far as they must (SolveSpace's way).
     VectorXd w = VectorXd::Ones(n);
-    for (int v : c.dragged) {
-        w[col.at(v)] = 0.02;
-        w[col.at(v + 1)] = 0.02;
-    }
-    for (int v : c.draggedRadii)
-        w[col.at(v)] = 0.02;
-
+    auto setDragWeight = [&](double weight) {
+        for (int v : c.dragged) {
+            w[col.at(v)] = weight;
+            w[col.at(v + 1)] = weight;
+        }
+        for (int v : c.draggedRadii)
+            w[col.at(v)] = weight;
+    };
     VectorXd r;
     SpMat Jm;
     int it = 0;
-    for (; it < opt.maxIterations; ++it) {
-        evaluate(sys, c, col, xg, r, &Jm);
-        if (!r.size() || r.lpNorm<Eigen::Infinity>() < opt.tolerance)
-            break;
-        VectorXd dx;
-        if (!newtonStep(Jm, w, r, dx))
-            break;
-        // Damped: shrink the step while the error grows.
-        const double merit0 = r.squaredNorm();
-        const VectorXd x0 = snapshot();
-        double alpha = 1.0;
-        bool improved = false;
-        for (int tries = 0; tries < 16 && !improved; ++tries, alpha *= 0.5) {
-            restore(x0);
-            apply(dx, alpha);
-            VectorXd r1;
-            evaluate(sys, c, col, xg, r1, nullptr);
-            improved = r1.squaredNorm() < merit0;
+    auto newton = [&](int limit) {
+        for (int k = 0; k < limit; ++k, ++it) {
+            evaluate(sys, c, col, xg, r, &Jm);
+            if (!r.size() || r.lpNorm<Eigen::Infinity>() < opt.tolerance)
+                break;
+            VectorXd dx;
+            if (!newtonStep(Jm, w, r, dx))
+                break;
+            // Damped: shrink the step while the error grows.
+            const double merit0 = r.squaredNorm();
+            const VectorXd x0 = snapshot();
+            double alpha = 1.0;
+            bool improved = false;
+            for (int tries = 0; tries < 16 && !improved; ++tries, alpha *= 0.5) {
+                restore(x0);
+                apply(dx, alpha);
+                VectorXd r1;
+                evaluate(sys, c, col, xg, r1, nullptr);
+                improved = r1.squaredNorm() < merit0;
+            }
+            if (!improved) {
+                restore(x0);
+                break;
+            }
+            if (dx.lpNorm<Eigen::Infinity>() * alpha < 1e-15)
+                break;
         }
-        if (!improved) {
-            restore(x0);
-            break;
+    };
+
+    // Pushing a point sideways off a straight track before linearizing can
+    // change the slope of a dimensioned line. Correcting that error then
+    // moves unrelated geometry on every mouse event. Accept a projection
+    // only if the actual (possibly nonlinear) equations still hold.
+    if (c.dragged.size() == 1 && c.draggedRadii.empty()) {
+        const int v = c.dragged.front();
+        const D2 target{xg[size_t(v)], xg[size_t(v + 1)]};
+        xg[size_t(v)] = c.dragOrigin.x;
+        xg[size_t(v + 1)] = c.dragOrigin.y;
+        // Preserve the structural entries: QR of J^T requires nonempty
+        // rows even for coordinates with zero derivative in this pose.
+        evaluate(sys, c, col, xg, r, &Jm, true);
+        VectorXd track;
+        double distance;
+        if (r.lpNorm<Eigen::Infinity>() <= opt.tolerance &&
+            linearDrag(Jm, col.at(v), col.at(v + 1), target - c.dragOrigin, track, distance)) {
+            const VectorXd start = snapshot();
+            auto along = [&](double travel) {
+                restore(start);
+                apply(track, travel);
+                evaluate(sys, c, col, xg, r, nullptr);
+                return r.allFinite() && r.lpNorm<Eigen::Infinity>() <= opt.tolerance;
+            };
+            // A tiny projection alone can't distinguish a straight slide
+            // from the tangent to a circle. Check a finite move in that case.
+            constexpr double probe = 0.1;   // mm
+            if (std::abs(distance) >= probe && along(distance))
+                return 1;
+            if (along(probe) || along(-probe)) {
+                // A signed dimension can reverse beyond the end of the
+                // track. Back off along it without reintroducing side load.
+                for (int i = 0; i < 7; ++i, distance *= 0.5)
+                    if (along(distance))
+                        return 1;
+                restore(start);
+                return 1;
+            }
+            restore(start);
         }
-        if (dx.lpNorm<Eigen::Infinity>() * alpha < 1e-15)
-            break;
+        xg[size_t(v)] = target.x;
+        xg[size_t(v + 1)] = target.y;
     }
+
+    // Try to satisfy the equations with the grabbed coordinates pinned to the
+    // cursor. A constrained handle (e.g. a point on a circle) may not reach it.
+    // Restart from the original seed before projecting onto the allowed motion.
+    if (!c.dragged.empty() || !c.draggedRadii.empty()) {
+        const VectorXd seed = snapshot();
+        setDragWeight(0.);
+        newton(std::min(opt.maxIterations, 8));
+        evaluate(sys, c, col, xg, r, nullptr);
+        if (!r.size() || r.lpNorm<Eigen::Infinity>() < opt.tolerance)
+            return it;
+        restore(seed);
+        setDragWeight(0.02);
+    }
+    newton(opt.maxIterations);
 
     // Levenberg-Marquardt when Newton didn't get there: far from a solution, or there is none
     // (then this finds the closest it can).
@@ -1673,9 +1849,11 @@ void analyzeComponent(System& sys, Component& c)
         std::vector<VectorXd> basis;
         std::vector<Eigen::Index> independent;   // the rows that added to the rank
         std::vector<Eigen::Index> dependent;
-        const double scale = std::max(1.0, Jm.cwiseAbs().maxCoeff());
         for (Eigen::Index row = 0; row < m; ++row) {
             VectorXd v = Jm.row(row).transpose();
+            // A direction on a very short line can have huge derivatives.
+            // It must not set the rank threshold for unrelated length rows.
+            const double scale = std::max(1.0, v.norm());
             for (int pass = 0; pass < 2; ++pass)
                 for (const VectorXd& q : basis)
                     v -= q.dot(v) * q;
@@ -1827,12 +2005,20 @@ void System::run()
         }
         if (!s.point(t.point))
             continue;
-        const int v = groupVar[size_t(group(t.point))];
+        const int g = group(t.point);
+        const int v = groupVar[size_t(g)];
         if (v < 0)
             continue;   // fixed: it can't be dragged
-        x[size_t(v)] = t.x;
-        x[size_t(v) + 1] = t.y;
-        comps[vroot(v)].dragged.push_back(v);
+        auto& component = comps[vroot(v)];
+        auto& dragged = component.dragged;
+        if (v == translationVar && !dragged.empty())
+            continue;   // all targets specify the same translation
+        if (dragged.empty())
+            component.dragOrigin = {x[size_t(v)], x[size_t(v + 1)]};
+        const D2 base = v == translationVar ? groupPos[size_t(g)] : D2{};
+        x[size_t(v)] = t.x - base.x;
+        x[size_t(v) + 1] = t.y - base.y;
+        dragged.push_back(v);
     }
     for (auto& [root, c] : comps) {
         (void)root;
@@ -1845,7 +2031,7 @@ void System::run()
         g_n = int(e.vars.size());
         Locals L(e.vars.size());
         for (size_t k = 0; k < e.vars.size(); ++k)
-            L[k].v = e.vars[k] >= 0 ? x[size_t(e.vars[k])] : e.consts[k];
+            L[k].v = e.value(k, x);
         const double v = std::abs(e.f(L).v);
         result.maxResidual = std::max(result.maxResidual, v);
         if (v > kFailTol && e.owner >= 0)
@@ -1874,8 +2060,9 @@ void System::finish()
         const int g = root(int(i));
         const int v = groupVar[size_t(g)];
         if (v >= 0) {
-            s.points[i].x = x[size_t(v)];
-            s.points[i].y = x[size_t(v) + 1];
+            const D2 base = v == translationVar ? groupPos[size_t(g)] : D2{};
+            s.points[i].x = base.x + x[size_t(v)];
+            s.points[i].y = base.y + x[size_t(v) + 1];
         } else if (!s.points[i].fixed) {
             s.points[i].x = groupPos[size_t(g)].x;
             s.points[i].y = groupPos[size_t(g)].y;
@@ -2052,6 +2239,28 @@ std::map<std::string, int> orientation(const Sketch& s, const std::vector<std::p
                     out["corner:" + place + ":" + lines[i].first->id + "/" + lines[j].first->id] = sine > 0 ? 1 : -1;
             }
     }
+    // Tangency alone admits a second, mirrored solution. Preserve the side
+    // of the directed segment on which the centre lies.
+    for (const Constraint& k : s.constraints) {
+        if (k.type != ConstraintType::Tangent || k.refs.size() != 2)
+            continue;
+        const Curve *line = s.curve(k.refs[0]), *round = s.curve(k.refs[1]);
+        if (!line || !round)
+            continue;
+        if (line->type != CurveType::Line)
+            std::swap(line, round);
+        if (line->type != CurveType::Line || (round->type != CurveType::Circle && round->type != CurveType::Arc))
+            continue;
+        double ax, ay, bx, by, x, y;
+        if (!at(line->a, ax, ay) || !at(line->b, bx, by) || !at(round->center, x, y))
+            continue;
+        const double dx = bx - ax, dy = by - ay, len = std::hypot(dx, dy);
+        if (len < 1e-8)
+            continue;
+        const double side = (dx * (y - ay) - dy * (x - ax)) / len;
+        if (std::abs(side) > 1e-8)
+            out["tangent:" + k.id] = side > 0 ? 1 : -1;
+    }
     // Triangles of lines and point-to-point distances.
     std::map<std::string, std::set<std::string>> next;
     auto link = [&](const std::string& a, const std::string& b) {
@@ -2111,9 +2320,94 @@ std::map<std::string, int> orientation(const Sketch& s, const std::vector<std::p
     return out;
 }
 
+// Do not pass through a vanished contact or wrap an arc through zero
+// sweep. A large valid change can still be reached in smaller steps.
+bool changesTangent(const Sketch& from, const Sketch& to)
+{
+    for (const auto& k : from.constraints) {
+        if (k.type != ConstraintType::Tangent || k.refs.size() != 2)
+            continue;
+        const Curve *a = from.curve(k.refs[0]), *b = from.curve(k.refs[1]);
+        if (!a || !b)
+            continue;
+        for (const auto* c : {a, b}) {
+            if (c->type == CurveType::Arc && from.point(c->center) && from.point(c->a) && from.point(c->b)) {
+                const auto old = arcShape(from, *c), next = arcShape(to, *c);
+                if ((old.r > 1e-7 && next.r < 1e-8) ||
+                    std::abs((next.end - next.start) - (old.end - old.start)) > kPi)
+                    return true;
+            }
+        }
+        if (b->type == CurveType::Line)
+            std::swap(a, b);
+        if (a->type == CurveType::Line && isCirc(*b)) {
+            auto side = [&](const Sketch& s) {
+                const Point *p = s.point(a->a), *q = s.point(a->b), *o = s.point(b->center);
+                if (!p || !q || !o)
+                    return 0.;
+                const double dx = q->x - p->x, dy = q->y - p->y, len = std::hypot(dx, dy);
+                return len < 1e-8 ? 0. : (dx * (o->y - p->y) - dy * (o->x - p->x)) / len;
+            };
+            const double initial = side(from);
+            if (std::abs(initial) > 1e-8 && side(to) * sgn(initial) < 1e-8)
+                return true;
+        }
+    }
+    return false;
+}
+
 SolveResult solve(Sketch& sketch, const SolveOptions& options)
 {
-    if (!options.continuation || !options.drag.empty())
+    if (!options.drag.empty()) {
+        sketch.reindex();
+        const auto signs = orientation(sketch, {});
+        // A sparse mouse stream can skip straight past a collapsed tangent.
+        // Check the segment direction as well as the signed side, since both
+        // endpoints and the circle can move in one solve.
+        auto safe = [&](const Sketch& next) {
+            if (changesTangent(sketch, next) || turned(signs, orientation(next, {}), nullptr))
+                return false;
+            for (const Constraint& k : sketch.constraints) {
+                if (k.type != ConstraintType::Tangent)
+                    continue;
+                for (const auto& ref : k.refs) {
+                    const auto* c = sketch.curve(ref);
+                    if (!c || c->type != CurveType::Line)
+                        continue;
+                    const auto *a = sketch.point(c->a), *b = sketch.point(c->b);
+                    const auto *p = next.point(c->a), *q = next.point(c->b);
+                    if (a && b && p && q && std::hypot(b->x-a->x, b->y-a->y) > 1e-7 &&
+                        (b->x-a->x)*(q->x-p->x) + (b->y-a->y)*(q->y-p->y) <= 0)
+                        return false;
+                }
+            }
+            return true;
+        };
+        SolveOptions step = options;
+        for (int retry = 0; retry < 7; ++retry) {
+            Sketch trial = sketch;
+            auto r = solveOnce(trial, step);
+            if (r.ok && r.maxResidual <= kFailTol && safe(trial)) {
+                sketch = std::move(trial);
+                return r;
+            }
+            for (auto& t : step.drag) {
+                if (const Point* p = sketch.point(t.point)) {
+                    t.x = (t.x + p->x) / 2;
+                    t.y = (t.y + p->y) / 2;
+                } else if (const Curve* c = sketch.curve(t.point); c && c->type == CurveType::Circle) {
+                    if (const Point* p = sketch.point(c->center)) {
+                        const double angle = std::atan2(t.y - p->y, t.x - p->x);
+                        t.x = (t.x + p->x + c->radius * std::cos(angle)) / 2;
+                        t.y = (t.y + p->y + c->radius * std::sin(angle)) / 2;
+                    }
+                }
+            }
+        }
+        step.drag.clear();
+        return solveOnce(sketch, step);
+    }
+    if (!options.continuation)
         return solveOnce(sketch, options);
     const auto t0 = std::chrono::steady_clock::now();
     sketch.reindex();
@@ -2144,6 +2438,16 @@ SolveResult solve(Sketch& sketch, const SolveOptions& options)
             turning.emplace_back(d.refs[0], d.refs[1]);
     }
     const Sketch start = sketch;
+    auto collapsed = [&](const Sketch& candidate) {
+        std::vector<std::string> ids;
+        for (const Curve& c : candidate.curves)
+            if (const Curve* was = start.curve(c.id); was && !candidate.isBuiltin(c.id)) {
+                const double a = curveSize(start, *was), b = curveSize(candidate, c);
+                if (a > 1e-3 && b >= 0 && b < 1e-5)
+                    ids.push_back(c.id);
+            }
+        return ids;
+    };
     auto finishWith = [&](SolveResult r, int steps, bool flipped, std::vector<std::string> where) {
         r.steps = steps;
         r.flipped = flipped;
@@ -2152,12 +2456,7 @@ SolveResult solve(Sketch& sketch, const SolveOptions& options)
         for (const Point& p : sketch.points)
             if (const Point* q = start.point(p.id); q && !sketch.isBuiltin(p.id))
                 r.moved = std::max(r.moved, std::hypot(p.x - q->x, p.y - q->y));
-        for (const Curve& c : sketch.curves)
-            if (const Curve* was = start.curve(c.id); was && !sketch.isBuiltin(c.id)) {
-                const double a = curveSize(start, *was), b = curveSize(sketch, c);
-                if (a > 1e-3 && b >= 0 && b < 1e-5)
-                    r.collapsed.push_back(c.id);
-            }
+        r.collapsed = collapsed(sketch);
         r.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return r;
     };
@@ -2173,10 +2472,39 @@ SolveResult solve(Sketch& sketch, const SolveOptions& options)
     Sketch jump = start;
     const SolveResult j = solveOnce(jump, quick);
     std::vector<std::string> where;
-    const bool jumpTurned = j.ok && turned(before, orientation(jump, turning), &where);
-    if (j.ok && !jumpTurned) {
+    const bool badTangent = changesTangent(start, jump);
+    const bool jumpTurned = j.ok && (turned(before, orientation(jump, turning), &where) || badTangent);
+    const auto lost = collapsed(jump);
+    if (j.ok && !jumpTurned && lost.empty()) {
         sketch = std::move(jump);
         return finishWith(solveOnce(sketch, options), 0, false, {});
+    }
+    // Sharing a distance change between both ends can squeeze a neighbouring
+    // segment to zero (e.g. between tangent fillets). Retry from the original
+    // shape with that segment held, so the free end can take up the change.
+    // Release the holds and verify the real equations before accepting it.
+    if (!lost.empty() && std::any_of(moves.begin(), moves.end(), [&](const Move& m) {
+            return start.dimensions[m.index].type == DimensionType::Distance;
+        })) {
+        SolveOptions held = quick;
+        for (const auto& id : lost) {
+            const Curve* c = start.curve(id);
+            if (c->type == CurveType::Line)
+                for (const auto* end : {&c->a, &c->b})
+                    if (const Point* p = start.point(*end))
+                        held.drag.push_back({p->id, p->x, p->y});
+        }
+        if (!held.drag.empty()) {
+            Sketch trial = start;
+            if (solveOnce(trial, held).ok) {
+                SolveResult r = solveOnce(trial, options);
+                if (r.ok && r.maxResidual <= kFailTol && collapsed(trial).empty() &&
+                    !changesTangent(start, trial) && !turned(before, orientation(trial, turning), nullptr)) {
+                    sketch = std::move(trial);
+                    return finishWith(std::move(r), 1, false, {});
+                }
+            }
+        }
     }
     // 2. Stepped there from the values it has (halving a step that fails or turns it, doubling one that works).
     Sketch cur = start;
@@ -2189,7 +2517,7 @@ SolveResult solve(Sketch& sketch, const SolveOptions& options)
             trial.dimensions[m.index].value = tn >= 1 ? m.to : m.from + (m.to - m.from) * tn;
         ++steps;
         const SolveResult r = solveOnce(trial, quick);
-        if (r.ok && !turned(before, orientation(trial, turning), nullptr)) {
+        if (r.ok && !changesTangent(cur, trial) && !turned(before, orientation(trial, turning), nullptr)) {
             cur = std::move(trial);
             t = tn;
             step = std::min(0.5, step * 2);
@@ -2202,6 +2530,13 @@ SolveResult solve(Sketch& sketch, const SolveOptions& options)
     if (t >= 1) {
         sketch = std::move(cur);
         return finishWith(solveOnce(sketch, options), steps, false, {});
+    }
+    // The ordinary last-resort jump is never allowed to reverse a
+    // tangency, including on the first placement of a dimension.
+    if (badTangent) {
+        SolveResult refused;
+        refused.error = "That size would reverse a tangent. The sketch has been left unchanged.";
+        return finishWith(std::move(refused), steps, true, std::move(where));
     }
     // 3. No way there that keeps it: where the jump went (turned over, or not solved).
     sketch = std::move(jump);

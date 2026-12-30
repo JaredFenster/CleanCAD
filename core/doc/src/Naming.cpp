@@ -908,6 +908,11 @@ Resolved resolveReference(const ModelState& state, const Json& ref)
             out.how = "name";
         } else if (groups[0].alias != groups[1].alias || groups[0].context != groups[1].context) {
             out.how = "context";
+        } else if (out.kind == RefKind::Edge && e->contains("sig") &&
+                   groups[0].dist <= 1e-7 && groups[1].dist > 1e-6) {
+            // Two short edges on opposite sides of a seam can share both face names and
+            // be much closer than 2% of the body size. Only one matches the pick exactly.
+            out.how = "context";
         } else if (groups[1].dist - groups[0].dist > 0.02) {
             out.how = "context";   // told apart by where it is: still the named element
         } else {

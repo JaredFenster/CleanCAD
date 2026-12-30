@@ -1,5 +1,6 @@
 #include "cc/ui/MainWindow.h"
 #include "cc/ui/Browser.h"
+#include "cc/ui/Theme.h"
 #include "cc/doc/Appearance.h"
 #include "cc/render/Viewport.h"
 #include "cc/render/ViewWindow.h"
@@ -61,10 +62,10 @@ QImage finishImage(const cc::doc::Appearance& look)
         }
     } else {
         image = QImage(1, 1, QImage::Format_RGBA8888);
-        image.fill(Qt::white);
+        image.fill(theme::kCoverage);
     }
     image = image.convertToFormat(QImage::Format_RGBA8888);
-    const QColor tint(QString::fromStdString(look.color.empty() ? "#ffffff" : look.color));
+    const QColor tint = look.color.empty() ? theme::kCoverage : QColor(QString::fromStdString(look.color));
     for (int y = 0; y < image.height(); ++y) {
         auto* row = image.scanLine(y);
         for (int x = 0; x < image.width(); ++x) {

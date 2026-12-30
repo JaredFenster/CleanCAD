@@ -1,4 +1,5 @@
 #include "cc/ui/ViewTools.h"
+#include "DragArrow.h"
 #include "cc/ui/DocumentUnits.h"
 
 #include "cc/doc/Assembly.h"
@@ -242,22 +243,50 @@ bool MeasureTool::keyPress(QKeyEvent* e)
 
 void MeasureTool::pick(QPointF logical)
 {
+    cc::render::PickHit hit;
+    if (m_filter->currentIndex() == 0)
+        hit.ref = m_host.sketchAt(logical);
+    if (!hit.ref.empty())
+        takeHit(hit);
+    else if (const auto c = m_host.viewport->view()->candidateAt(logical))
+        takeHit(*c);
+}
+
+void MeasureTool::selectBox(const cc::render::SelectionBox& box)
+{
+    auto* view = m_host.viewport->view();
+    // A shallow crossing across a rim means its edges. A face window
+    // still takes the face, and Body mode always measures whole bodies.
+    std::vector<cc::render::SelectionItem> items;
+    if (box.crossing && m_filter->currentIndex() == 0)
+        items = view->boxItems(box, {false, false, true, false});
+    if (items.empty())
+        items = view->boxItems(box, view->selectionFilter());
+    if (items.size() > 2) {
+        m_host.status(tr("Select one or two items to measure"));
+        return;
+    }
+    if (items.size() == 2)
+        m_picks.clear();
+    for (const auto& item : items) {
+        cc::render::PickHit hit;
+        hit.item = item;
+        hit.objectIndex = view->scene().indexOf(item.object);
+        takeHit(hit);
+    }
+}
+
+void MeasureTool::takeHit(const cc::render::PickHit& hit)
+{
     auto* view = m_host.viewport->view();
     const auto r = m_host.last();
     if (!r || !r->finalState)
         return;
     Picked p;
-    // The sketch being edited first (its editor draws it); else what the view hovers, by its one rule (sketch points and
-    // curves, the model's corners and edges, axes, then by depth faces and planes; whole bodies: the model's alone).
-    std::string ref = m_filter->currentIndex() == 0 ? m_host.sketchAt(logical) : std::string();
-    const std::optional<cc::render::PickHit> c = ref.empty() ? view->candidateAt(logical) : std::nullopt;
-    if (c && !c->model())
-        ref = c->ref;
-    if (!ref.empty()) {
-        p.item = {{"reference", ref}};
-        p.reference = ref;
-    } else if (c) {
-        const cc::render::PickHit& hit = *c;
+    if (!hit.model()) {
+        p.item = {{"reference", hit.ref}};
+        p.reference = hit.ref;
+    } else {
         const cc::render::SceneObject& object = view->scene().objects()[size_t(hit.objectIndex)];
         const auto& mesh = object.mesh;
         p.selection = hit.item;
@@ -287,8 +316,6 @@ void MeasureTool::pick(QPointF logical)
         default:
             break;
         }
-    } else {
-        return;   // (empty space: what's measured stays)
     }
     try {
         (void)cc::doc::measureItem(*r->finalState, p.item);
@@ -882,10 +909,10 @@ AppearanceTool::AppearanceTool(ToolHost host) : ViewTool(std::move(host))
     auto* presets = m_panel->addChoice(tr("Preset"), {tr("Custom"), tr("Polished Steel"), tr("Brushed Metal"), tr("Matte Plastic"), tr("Carbon Fiber")});
     presets->setObjectName("appearance:preset");
     connect(presets, &QComboBox::currentIndexChanged, this, [this](int index) {
-        if (index == 1) choose({"#b8bdc3", tr("Polished Steel"), {{"roughness", .08}, {"metallic", 1.0}}});
-        if (index == 2) choose({"#b8bdc3", tr("Brushed Metal"), {{"roughness", .38}, {"metallic", 1.0}}});
+        if (index == 1) choose({kSteelPaint, tr("Polished Steel"), {{"roughness", .08}, {"metallic", 1.0}}});
+        if (index == 2) choose({kSteelPaint, tr("Brushed Metal"), {{"roughness", .38}, {"metallic", 1.0}}});
         if (index == 3) { auto b = currentBrush(); b.surface = {{"roughness", .85}, {"metallic", 0.0}}; choose(b); }
-        if (index == 4) choose({"#ffffff", tr("Carbon Fiber"), {{"roughness", .24}, {"metallic", .25}, {"pattern", "carbon_fiber"}, {"scale", {6.,6.}}}});
+        if (index == 4) choose({kUntinted, tr("Carbon Fiber"), {{"roughness", .24}, {"metallic", .25}, {"pattern", "carbon_fiber"}, {"scale", {6.,6.}}}});
     });
     m_roughness = m_panel->addValue(tr("Roughness (0–1)"), ".45"); m_roughness->setObjectName("appearance:roughness");
     m_metallic = m_panel->addValue(tr("Metallic (0–1)"), "0"); m_metallic->setObjectName("appearance:metallic");
@@ -903,7 +930,7 @@ AppearanceTool::AppearanceTool(ToolHost host) : ViewTool(std::move(host))
         if (!file.open(QIODevice::ReadOnly)) { m_host.status(tr("Cannot read texture")); return; }
         const QByteArray data = file.readAll(); image.loadFromData(data);
         if (image.isNull() || image.width() > 8192 || image.height() > 8192 || data.size() > 48 * 1024 * 1024) { m_host.status(tr("Use an image up to 8192 pixels and 48 MB")); return; }
-        auto b = currentBrush(); b.color = "#ffffff"; b.name = QFileInfo(path).fileName();
+        auto b = currentBrush(); b.color = kUntinted; b.name = QFileInfo(path).fileName();
         b.surface.erase("pattern"); b.surface.erase("skin");
         b.surface["texture"] = {{"image", data.toBase64().toStdString()}, {"size", {image.width(), image.height()}}};
         b.surface["scale"] = {10.,10.}; choose(b);
@@ -1213,6 +1240,12 @@ void AppearanceTool::endStroke(bool keep)
 void AppearanceTool::cursorMoved(QPointF at)
 {
     m_host.viewport->view()->hoverAt(at);
+}
+
+void AppearanceTool::selectBox(const cc::render::SelectionBox& box)
+{
+    m_host.viewport->view()->addBoxItems(box, m_picks);
+    showPicks();
 }
 
 bool AppearanceTool::mouseRelease(QMouseEvent* e)
@@ -1560,6 +1593,41 @@ void DeviationTool::cursorMoved(QPointF at)
     view->hoverAt(at * view->devicePixelRatio());
 }
 
+void DeviationTool::selectBox(const cc::render::SelectionBox& box)
+{
+    auto* view = m_host.viewport->view();
+    const auto items = view->boxItems(box, view->selectionFilter());
+    if (items.empty())
+        return;
+    std::set<std::string> bodies;
+    for (const auto& item : items) {
+        std::string body, path;
+        cc::doc::splitObjectId(item.object, body, path);
+        bodies.insert(body);
+    }
+    if (m_panel->active() == 0) {
+        if (bodies.size() != 1) {
+            m_host.status(tr("Select just one scan body"));
+            return;
+        }
+        m_scan = *bodies.begin();
+        std::erase(m_compare, m_scan);
+        m_panel->setActive(1);
+    } else {
+        for (const auto& body : bodies) {
+            if (body == m_scan)
+                continue;
+            const auto it = std::find(m_compare.begin(), m_compare.end(), body);
+            if (it == m_compare.end())
+                m_compare.push_back(body);
+            else if (box.modifiers & Qt::ControlModifier)
+                m_compare.erase(it);
+        }
+    }
+    updatePicks();
+    compute();
+}
+
 bool DeviationTool::mouseRelease(QMouseEvent* e)
 {
     if (e->button() != Qt::LeftButton || !m_pressed)
@@ -1832,7 +1900,7 @@ void InterferenceTool::showOverlaps()
         o.mesh = m_found[i].mesh;
         o.color = theme::pal().danger;   // where they overlap: red
         o.opacity = 0.85f;
-        o.onTop = true;
+        o.overlay = cc::render::SceneOverlay::Highlight;
         o.pickable = false;
         extra.push_back(std::move(o));
     }
@@ -1871,6 +1939,12 @@ bool InterferenceTool::mouseMove(QMouseEvent* e)
 void InterferenceTool::cursorMoved(QPointF at)
 {
     m_host.viewport->view()->hoverAt(at);
+}
+
+void InterferenceTool::selectBox(const cc::render::SelectionBox& box)
+{
+    m_host.viewport->view()->addBoxItems(box, m_picks);
+    updatePicks();
 }
 
 bool InterferenceTool::mouseRelease(QMouseEvent* e)
@@ -2229,7 +2303,7 @@ void SectionTool::setOffset(double mm)
     m_distance->setText(units::format(mm, doc ? units::length(*doc->definition()) : QStringLiteral("mm")));
 }
 
-bool SectionTool::arrowFrame(QVector3D& base, QVector3D& dir, float& length) const
+bool SectionTool::arrowFrame(QVector3D& base, QVector3D& dir) const
 {
     const auto r = m_host.last();
     const bool z = zonal();
@@ -2246,15 +2320,6 @@ bool SectionTool::arrowFrame(QVector3D& base, QVector3D& dir, float& length) con
     dir = QVector3D(float(plane->normal[0]), float(plane->normal[1]), float(plane->normal[2]));
     // In the middle of the model (as it was when the dialog opened), on the plane.
     base = m_centre - dir * QVector3D::dotProduct(m_centre - at, dir);
-    // 70 px long, whatever the zoom.
-    auto* view = m_host.viewport->view();
-    QPointF a, b;
-    length = 20;
-    if (view->toPixels(base, a) && view->toPixels(base + dir, b)) {
-        const double perMm = std::hypot(b.x() - a.x(), b.y() - a.y());
-        if (perMm > 1e-3)
-            length = float(70.0 / perMm);
-    }
     return true;
 }
 
@@ -2263,22 +2328,11 @@ void SectionTool::updateArrow()
     auto* view = m_host.viewport->view();
     cc::render::Overlay overlay;
     QVector3D base, dir;
-    float length = 0;
-    if (arrowFrame(base, dir, length)) {
-        const QColor c = theme::pal().manipulator;
-        const QVector3D tip = base + dir * length;
-        overlay.lines.push_back({base, tip, c, 2.5f});
-        const QVector3D across = QVector3D::crossProduct(dir, view->camera().forward()).normalized();
-        const float head = length * 0.22f;
-        const QVector3D neck = tip - dir * head;
-        overlay.triangles.push_back({tip + dir * head * 0.2f, neck + across * head * 0.45f, neck - across * head * 0.45f, c});
-        overlay.points.push_back({base, c, 7.f, true, true, theme::pal().pointFill});
-        // Where it is, for tests (cc.app.arrow("section:panel")).
-        QPointF from, to;
-        if (view->toPixels(base, from) && view->toPixels(tip, to)) {
-            m_panel->setProperty("arrowFrom", from);
-            m_panel->setProperty("arrowTo", to);
-        }
+    QPointF from, to;
+    if (arrowFrame(base, dir) && dragarrow::draw(*view, &overlay, base, dir,
+                                                m_dragging ? theme::pal().hot : theme::pal().manipulator, from, to)) {
+        m_panel->setProperty("arrowFrom", from);
+        m_panel->setProperty("arrowTo", to);
     }
     // Zonal: a numbered callout at each zone (SolidWorks'), a chip over the model; a zone taken away filled in, one kept
     // outlined, the one under the mouse framed in the hot colour.
@@ -2350,23 +2404,14 @@ bool SectionTool::mousePress(QMouseEvent* e)
         return true;
     }
     QVector3D base, dir;
-    float length = 0;
-    if (arrowFrame(base, dir, length)) {
-        auto* view = m_host.viewport->view();
-        QPointF a, b;
-        if (view->toPixels(base, a) && view->toPixels(base + dir * length, b)) {
-            // Near the arrow's line: it's the arrow's.
-            const QPointF ab = b - a, ap = e->position() - a;
-            const double len2 = ab.x() * ab.x() + ab.y() * ab.y();
-            const double t = len2 > 0 ? std::clamp((ap.x() * ab.x() + ap.y() * ab.y()) / len2, 0.0, 1.25) : 0;
-            const QPointF nearest = a + ab * t;
-            if (std::hypot(e->position().x() - nearest.x(), e->position().y() - nearest.y()) < 9) {
-                m_dragging = true;
-                m_dragStart = offsetValue();
-                m_dragFrom = e->position();
-                return true;
-            }
-        }
+    QPointF from, to;
+    if (arrowFrame(base, dir) && dragarrow::draw(*m_host.viewport->view(), nullptr, base, dir, {}, from, to) &&
+        dragarrow::hit(e->position(), from, to)) {
+        m_dragging = true;
+        m_dragStart = offsetValue();
+        m_dragFrom = e->position();
+        updateArrow();
+        return true;
     }
     m_pressed = true;
     m_pressAt = e->position();
@@ -2378,9 +2423,8 @@ bool SectionTool::mouseMove(QMouseEvent* e)
     auto* view = m_host.viewport->view();
     if (m_dragging) {
         QVector3D base, dir;
-        float length = 0;
         QPointF a, b;
-        if (arrowFrame(base, dir, length) && view->toPixels(base, a) && view->toPixels(base + dir, b)) {
+        if (arrowFrame(base, dir) && view->toPixels(base, a) && view->toPixels(base + dir, b)) {
             // Along the arrow on the screen, at this many pixels to the millimetre.
             const QPointF ab = b - a;
             const double len2 = ab.x() * ab.x() + ab.y() * ab.y();
@@ -2418,6 +2462,7 @@ bool SectionTool::mouseRelease(QMouseEvent* e)
         return false;
     if (m_dragging) {
         m_dragging = false;
+        updateArrow();
         return true;
     }
     if (m_pressedCallout >= 0) {

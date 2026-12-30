@@ -25,7 +25,7 @@ layout(std140, binding = 0) uniform Frame {
 layout(location = 0) out vec3 vNormal;   // view space
 layout(location = 1) out vec3 vViewPos;  // view space
 layout(location = 2) out vec4 vColor;
-layout(location = 3) out float vAnalyse;  // positive: analysis; negative: flat occluded preview
+layout(location = 3) out float vAnalyse;  // positive: analysis; -1: buried cut; -2: exposed tool
 
 void main()
 {

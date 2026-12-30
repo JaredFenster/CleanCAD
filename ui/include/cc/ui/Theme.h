@@ -36,6 +36,7 @@ struct Palette {
     QColor success, onSuccess, warning, danger;   // the one green, amber and red for status (danger is the only red)
     QColor shadow;        // under a sheet of paper, a popup
     QColor tooltipKey;    // a shortcut in a tooltip
+    QColor agent, agentHighlight;
 
     // ---- The view ----
     QColor canvasTop, canvasBottom;
@@ -46,7 +47,7 @@ struct Palette {
     // selected, and the hover's black core in a grey halo (a hovered face is its own colour lightened). Fixed, not the accent.
     QColor selectRim, bodySelected, hoverCore, hoverHalo;
     QColor referenceHover, referenceSelect;
-    QColor previewAdd, previewCut;   // what a feature adds (amber) and takes away (red), with their alpha
+    QColor previewCut, previewCutEdge;   // red removal previews
     QColor windowBox, crossingBox;   // a box selection left to right / right to left
     QColor manipulator;   // an arrow, dial or handle to drag (fixed blue, not the accent)
     QColor hot;           // a manipulator under the mouse
@@ -177,6 +178,7 @@ QColor over(const QColor& top, const QColor& under);
 // WCAG 2.x: relative luminance, and the contrast ratio of two opaque colours (1..21).
 double luminance(const QColor& c);
 double contrast(const QColor& a, const QColor& b);
+QColor inkOn(const QColor& bg);
 // `c` moved towards black or white (whichever gains) until it stands `ratio` against `bg`.
 QColor ensureContrast(const QColor& c, const QColor& bg, double ratio);
 
@@ -192,6 +194,9 @@ QStringList iconNames();                         // every drawn icon, sorted
 // A mask's ink: white coverage on transparent, tinted when it's drawn (constraint marks, the text atlas).
 inline const QColor kCoverage{255, 255, 255};
 inline const QColor kFinish{43, 125, 58};        // Finish Sketch (= success, light)
+// Markup is saved into screenshots. Change Review colours denote geometry state.
+inline const QColor kMarkupRed{222, 86, 63}, kMarkupBlue{52, 134, 216}, kMarkupYellow{228, 186, 59};
+inline const QColor kReviewUnchanged{145, 151, 158}, kReviewRemoved{214, 92, 92}, kReviewAdded{67, 176, 133};
 // Fixed analysis colours: the legend must match the tendon's physical shortening/lengthening ramp.
 inline const QColor kTendonShorter{44, 116, 216};
 inline const QColor kTendonLonger{220, 66, 50};

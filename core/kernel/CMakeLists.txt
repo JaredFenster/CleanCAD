@@ -12,6 +12,7 @@ add_library(cc_kernel
   src/MeshCache.cpp
   src/Ops.cpp
   src/KnifeFillet.cpp
+  src/JunctionFillet.cpp
   src/Guard.cpp
   src/Bounds.cpp
   src/Faults.cpp

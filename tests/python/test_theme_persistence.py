@@ -40,5 +40,11 @@ def test_workspace_theme_restart(tmp_path):
     assert initial == dict(profile='graphite', theme=dict(mode='dark', body='steel', accent='blue', usage='cad'))
     restored = run('restored', 'cc.app.theme("light")')
     assert restored == dict(profile='carbon', theme=dict(mode='dark', body='copper', accent='teal', usage='one'))
-    paired = run('paired')
+    paired = run('paired', 'cc.app.preferences("theme")\n'
+                           'cc.app.set_widget("theme:part_hex", "#7FA6D2")\n'
+                           'cc.app.key("Return", widget="theme:part_hex")')
     assert paired == dict(profile='drafting', theme=dict(mode='light', body='copper', accent='teal', usage='one'))
+    restored_colour = tmp_path / "part.txt"
+    run('part', 'cc.app.theme(preset="studio")\ncc.app.preferences("theme")\n'
+                f'Path({str(restored_colour)!r}).write_text(cc.app.widget_text("theme:part_hex"))')
+    assert restored_colour.read_text() == "#7FA6D2"

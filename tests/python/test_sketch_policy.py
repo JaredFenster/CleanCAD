@@ -187,3 +187,31 @@ def test_old_unfixed_auto_keeps_the_old_depths(tmp_path):
     o = cc.open(str(old), show=False)
     assert o.volume() == pytest.approx((total - lens) * 2, rel=1e-3)
     assert d.volume() == pytest.approx(total * 2, rel=1e-3)
+
+
+def test_repeating_relations_reuses_the_same_pair_but_keeps_other_contacts():
+    d, s = new()
+    arc = s.arc((-17, 12), (-21, 15), (-17, 7))
+    left = s.line(arc.start, (-15, 23))
+    base = s.line(arc.end, (1, 7))
+    s.tangent(arc, left)
+    s.tangent(arc, base)
+    original = ids(s)
+    for _ in range(15):
+        s.tangent(left, arc)
+        s.tangent(arc, left)
+    assert ids(s) == original
+    assert len(original) == 2
+    assert s.status()["solved"]
+    s.horizontal(base)
+    s.horizontal(base)
+    assert len(ids(s)) == 3
+
+
+def test_duplicate_relations_with_fresh_ids_in_one_edit():
+    d, s = new()
+    r = s._edit(add={"points": {"$a": [1, 1], "$b": [4, 1]},
+                     "constraints": [{"id": "$first", "type": "horizontal", "refs": ["$a", "$b"]},
+                                     {"id": "$again", "type": "horizontal", "refs": ["$b", "$a"]}]})
+    assert ids(s) == [r["ids"]["$first"]]
+    assert r["ids"]["$again"] == r["ids"]["$first"]

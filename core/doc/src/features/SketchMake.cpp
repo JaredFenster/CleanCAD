@@ -376,6 +376,23 @@ std::vector<P2> intersect(const Shape& x, const Shape& y, double lenTol = 0)
 
 // ---- The tools -----------------------------------------------------------------------------
 
+// A UI slot may name its generated geometry for inferred constraints in
+// the same sketch.edit. These temporary names never enter the saved sketch.
+void bindSlot(Maker& m, const Json& t, std::initializer_list<std::pair<const char*, std::string>> roles)
+{
+    if (!t.contains("bind"))
+        return;
+    const std::string prefix = t.at("bind").get<std::string>();
+    if (prefix.empty() || prefix.front() != '$')
+        throw FeatureError("slot bindings need a temporary name beginning with $");
+    for (const auto& [role, id] : roles) {
+        const auto name = prefix + "." + role;
+        if (m.out.ids.contains(name))
+            throw FeatureError("duplicate slot binding " + name);
+        m.out.ids[name] = id;
+    }
+}
+
 // Center-to-center slot: two half circles joined by lines, all tangent; the arcs equal; a
 // construction line between the centres; "width" (optional) a dimension across.
 void makeSlot(Maker& m, const Json& t)
@@ -400,8 +417,13 @@ void makeSlot(Maker& m, const Json& t)
     const std::string axis = m.line(c0, c1, true);
     if (t.contains("length"))
         m.dim("distance", {axis}, t["length"]);
-    if (t.contains("center"))   // a centre point slot: its middle there
-        m.con("midpoint", {m.point(t["center"]), axis});
+    bindSlot(m, t, {{"a", c0}, {"b", c1}, {"axis", axis}, {"cap0", leftArc}, {"cap1", right},
+                    {"top", top}, {"bottom", bottom}});
+    if (t.contains("center")) {
+        const auto center = m.point(t["center"]);
+        m.con("midpoint", {center, axis});
+        bindSlot(m, t, {{"center", center}});
+    }
     m.con("tangent", {bottom, right});
     m.con("tangent", {right, top});
     m.con("tangent", {top, leftArc});
@@ -430,12 +452,14 @@ void makeArcSlot(Maker& m, const Json& t)
     const std::string o0 = m.newPoint(at(R + r, a0)), o1 = m.newPoint(at(R + r, a1));
     const std::string i0 = m.newPoint(at(R - r, a0)), i1 = m.newPoint(at(R - r, a1));
     const bool ccw = sw > 0;
-    m.arc(c, ccw ? e0 : e1, ccw ? e1 : e0, true);   // down its middle
+    const auto axis = m.arc(c, ccw ? e0 : e1, ccw ? e1 : e0, true);   // down its middle
     const std::string outer = ccw ? m.arc(c, o0, o1) : m.arc(c, o1, o0);
     const std::string inner = ccw ? m.arc(c, i0, i1) : m.arc(c, i1, i0);
     // The ends bulge away from the slot: back at its start, on past its end.
     const std::string cap0 = ccw ? m.arc(e0, i0, o0) : m.arc(e0, o0, i0);
     const std::string cap1 = ccw ? m.arc(e1, o1, i1) : m.arc(e1, i1, o1);
+    bindSlot(m, t, {{"a", e0}, {"b", e1}, {"center", c}, {"axis", axis}, {"cap0", cap0},
+                    {"cap1", cap1}, {"inner", inner}, {"outer", outer}});
     m.con("tangent", {outer, cap0});
     m.con("tangent", {inner, cap0});
     m.con("tangent", {outer, cap1});
@@ -525,7 +549,8 @@ void makeTangentArc(Maker& m, const Json& t)
     const double k = dot(chord, chord) / (2 * dot(nrm, chord));
     const std::string ctr = m.newPoint(p + nrm * k);
     const std::string end = t.contains("to") && t["to"].is_string() ? t["to"].get<std::string>() : m.newPoint(to);
-    const std::string a = side > 0 ? m.arc(ctr, at, end) : m.arc(ctr, end, at);
+    const bool construction = t.value("construction", false);
+    const std::string a = side > 0 ? m.arc(ctr, at, end, construction) : m.arc(ctr, end, at, construction);
     m.con("tangent", {from, a});
 }
 

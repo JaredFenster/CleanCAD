@@ -1,4 +1,5 @@
 #include "cc/ui/FeatureDialog.h"
+#include "DragArrow.h"
 #include "cc/ui/MainWindow.h"
 #include "cc/ui/DocumentUnits.h"
 
@@ -15,6 +16,7 @@
 #include "cc/doc/SheetMetal.h"
 #include "cc/doc/StandardParts.h"
 #include "cc/doc/Naming.h"
+#include "cc/doc/ExtrudeProfiles.h"
 #include "cc/render/Viewport.h"
 #include "cc/ui/Canvas.h"
 
@@ -76,6 +78,7 @@
 #include <QSpinBox>
 #include <QCoreApplication>
 #include <QPointer>
+#include <QPainter>
 #include <QThreadPool>
 #include <QTimer>
 
@@ -96,8 +99,9 @@ namespace {
 QString valueBoxStyle(const QColor& border)
 {
     const QColor sel = cc::ui::theme::withAlpha(cc::ui::theme::pal().accentFill, 0.25);
-    return QStringLiteral("QLineEdit { background: %1; color: %2; border: 1.5px solid %3; border-radius: 3px;"
-                          " padding: 2px 6px; selection-background-color: rgba(%4, %5); selection-color: %2; }")
+    return QStringLiteral("QLineEdit { background: %1; color: %2; border: 2px solid %3; border-radius: 3px;"
+                          " font-size: 13px; font-weight: 600; padding: 3px 6px;"
+                          " selection-background-color: rgba(%4, %5); selection-color: %2; }")
         .arg(cc::ui::theme::pal().field.name(), cc::ui::theme::pal().text.name(), border.name(),
              QStringLiteral("%1, %2, %3").arg(sel.red()).arg(sel.green()).arg(sel.blue()), QString::number(sel.alpha()));
 }
@@ -251,6 +255,37 @@ FieldSpec whenOn(FieldSpec f, std::string key, bool on = true)
 const std::vector<std::pair<QString, std::string>> kOps = {
     {QObject::tr("Join"), "join"}, {QObject::tr("Cut"), "cut"}, {QObject::tr("Intersect"), "intersect"},
     {QObject::tr("New Body"), "new"}, {QObject::tr("New Component"), "component"}};
+
+// Echo the tool in the Operation field. The sign and the full label remain
+// legible without having to tell the two preview colours apart.
+QIcon operationIcon(const std::string& op)
+{
+    if (op != "join" && op != "cut" && op != "intersect")
+        return {};
+    const auto& pal = theme::pal();
+    const QColor fill = theme::withAlpha(op == "join" ? pal.modelBody : pal.previewCut, 1);
+    QPixmap pm(32, 32);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setBrush(fill);
+    p.setPen(QPen(fill.darker(135), 2));
+    if (op == "intersect") {
+        p.setBrush(Qt::NoBrush);
+        p.drawEllipse(QPointF(11, 16), 9, 9);
+        p.drawEllipse(QPointF(21, 16), 9, 9);
+        p.setBrush(fill);
+        p.drawEllipse(QPointF(16, 16), 3, 6);
+    } else {
+        p.drawRoundedRect(QRectF(3, 3, 26, 26), 6, 6);
+        p.setPen(QPen(theme::inkOn(fill), 3.5, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(9, 16, 23, 16);
+        if (op == "join")
+            p.drawLine(16, 9, 16, 23);
+    }
+    return QIcon(pm);
+}
+
 const std::vector<std::pair<QString, std::string>> kDirections = {
     {QObject::tr("One Side"), "one"}, {QObject::tr("Two Sides"), "two"}, {QObject::tr("Symmetric"), "symmetric"}};
 std::vector<std::pair<QString, std::string>> isoSizes()
@@ -515,6 +550,30 @@ Json plain(const Values& v)
     return d;
 }
 // Profile picks ({"sketch", "at": [u, v]} each) as the feature's "profiles" (one sketch's).
+// Only sketches attached to this exact face and currently visible divide it.
+// Store their ids so subsequent edits and file reopen use the same boundaries.
+Json faceProfile(const Json& face, const cc::doc::RegenResultPtr& last,
+                 const std::function<bool(const std::string&)>& shown)
+{
+    Json pick = {{"face", face}};
+    if (!last || !last->definition || !last->finalState)
+        return pick;
+    for (const auto& [sid, geometry] : last->finalState->sketches) {
+        if (!geometry || geometry->profiles.empty() || (shown && !shown(sid)))
+            continue;
+        const auto feature = last->definition->feature(sid);
+        if (!feature)
+            continue;
+        const Json support = feature->data.value("plane", Json());
+        if (!support.is_object() || !support.contains("face") || support.value("body", "") != face.value("body", ""))
+            continue;
+        const auto resolved = cc::doc::resolveReference(*last->finalState, support);
+        if (resolved.ok() && std::find(resolved.topo.begin(),resolved.topo.end(),face.value("topo",-1)) != resolved.topo.end())
+            pick["outside"].push_back(sid);
+    }
+    return pick;
+}
+
 Json profilesOf(const Json& picks)
 {
     if (picks.is_object())
@@ -523,6 +582,12 @@ Json profilesOf(const Json& picks)
     Json at = Json::array(), faces = Json::array();
     for (const Json& p : picks) {
         if (p.is_object() && p.contains("face")) {
+            if (p.contains("outside")) {
+                auto& groups = out["outside"];
+                while (groups.size() < faces.size())
+                    groups.push_back(Json::array());
+                groups.push_back(p["outside"]);
+            }
             faces.push_back(p["face"]);   // a planar face of a body (extrude)
             continue;
         }
@@ -787,9 +852,13 @@ std::map<std::string, FeatureSpec> buildSpecs()
                         {{QObject::tr("Normal"), "normal"}, {QObject::tr("Close"), "close"}, {QObject::tr("Loose"), "loose"}}),
                  "tap", {"clearance"}),
             when(val("diameter", QObject::tr("Diameter"), "6 mm"), "tap", {"simple"}),
-            choice("extent", QObject::tr("Extents"), {{QObject::tr("Distance"), "distance"}, {QObject::tr("All"), "all"}}),
+            choice("extent", QObject::tr("Extents"),
+                   {{QObject::tr("Distance"), "distance"}, {QObject::tr("All"), "all"},
+                    {QObject::tr("To Next"), "next"}, {QObject::tr("To Object"), "to"}}),
             when(val("depth", QObject::tr("Depth"), "10 mm"), "extent", {"distance"}),
-            choice("tip", QObject::tr("Drill Point"), {{QObject::tr("Angle"), "angle"}, {QObject::tr("Flat"), "flat"}}),
+            when(sel("to", QObject::tr("Depth Target"), PickKind::Target, false), "extent", {"to"}),
+            when(choice("tip", QObject::tr("Drill Point"), {{QObject::tr("Angle"), "angle"}, {QObject::tr("Flat"), "flat"}}),
+                 "extent", {"distance", "all"}),
             when(val("cbore_diameter", QObject::tr("Counterbore Diameter"), "10 mm"), "type", {"counterbore"}),
             when(val("cbore_depth", QObject::tr("Counterbore Depth"), "5 mm"), "type", {"counterbore"}),
             when(val("csink_diameter", QObject::tr("Countersink Diameter"), "12 mm"), "type", {"countersink"}),
@@ -2728,7 +2797,11 @@ FeatureCommand::FeatureCommand(const FeatureSpec& spec, std::shared_ptr<cc::doc:
                 }
             } else {
                 fl.choice = m_panel->addChoice(f.label, labels);
-                fl.choice->setFixedWidth(130);
+                if (m_spec.toolPreview && f.key == "op") {
+                    fl.choice->setIconSize(QSize(16, 16));
+                    for (int i = 0; i < int(f.choices.size()); ++i)
+                        fl.choice->setItemIcon(i, operationIcon(f.choices[size_t(i)].second));
+                }
                 if (f.key == "_align")
                     connect(fl.choice, &QComboBox::activated, this, [this] { m_alignTouched = true; });   // (by hand only)
             }
@@ -3005,6 +3078,14 @@ FeatureCommand::FeatureCommand(const FeatureSpec& spec, std::shared_ptr<cc::doc:
                 m_refBox[k] = box;
             }
     }
+    // Sample non-stretchable geometry at most once per interval. Do not
+    // restart this timer on every move: a long drag must still show progress.
+    m_dragPreviewTimer = new QTimer(this);
+    m_dragPreviewTimer->setSingleShot(true);
+    connect(m_dragPreviewTimer, &QTimer::timeout, this, [this] {
+        if (m_dragging)
+            requestAsyncPreview();
+    });
     m_previewTimer = new QTimer(this);
     m_previewTimer->setSingleShot(true);
     m_previewTimer->setInterval(60);   // (a pause in the typing; the preview itself is built in the background)
@@ -3036,6 +3117,18 @@ FeatureCommand::FeatureCommand(const FeatureSpec& spec, std::shared_ptr<cc::doc:
         refresh();
         schedulePreview();
     });
+    if (m_spec.type == "hole") {
+        auto* depth = field("depth")->value;
+        depth->installEventFilter(this);
+        depth->setToolTip(tr("Type a distance or click here and pick a face, plane or vertex."));
+        connect(field("extent")->choice, &QComboBox::currentIndexChanged, this, [this](int) {
+            if (!m_loading && get(values(), "extent") == "to") {
+                Field* target = field("to");
+                m_panel->setActive(target->select);
+                setFilter(target->spec->pick);
+            }
+        });
+    }
     connect(m_panel, &CommandPanel::activated, this, [this](int) {
         m_awaiting = true;   // (a field chosen: a click it doesn't take says what it's for)
         showNote({});
@@ -3308,6 +3401,14 @@ Json FeatureCommand::data() const
 {
     const Values v = values();
     Json d = m_spec.build ? m_spec.build(v) : plain(v);
+    // Edits patch the old feature. Remove the inactive depth input so its reference or
+    // parameter can't keep driving a hole after switching extents.
+    if (m_spec.type == "hole" && !m_editing.empty()) {
+        if (get(v, "extent") != "to")
+            d["to"] = nullptr;
+        if (get(v, "extent") != "distance")
+            d["depth"] = nullptr;
+    }
     if (m_spec.type == "mirror" && d.is_object()) {
         if (d.contains("plane2") && (d["plane2"].is_null() || (d["plane2"].is_array() && d["plane2"].empty())))
             d.erase("plane2");
@@ -3383,6 +3484,7 @@ Json FeatureCommand::data() const
 
 void FeatureCommand::refresh()
 {
+    m_dragFrame.reset();
     smartAfterPicks();   // (a new first profile: the way it goes, from the side it was picked from)
     const Values v = values();
     std::vector<cc::render::SelectionItem> items;
@@ -4027,7 +4129,7 @@ void FeatureCommand::takePreselection()
                 const Json face = {{"body", it.object}, {"kind", "face"}, {"topo", int(mesh->faces[size_t(it.index)].topoIndex)}};
                 if (!planeOf({{"face", face}}))
                     continue;
-                p.value = {{"face", face}};
+                p.value = faceProfile(face, last, m_host.sketchShown);
                 m_profilesPreselected = true;
             } else if (mesh && it.kind == cc::render::PickKind::Edge && it.index >= 0 && size_t(it.index) < mesh->edges.size() &&
                        (k == PickKind::Edges || k == PickKind::EdgesFaces || k == PickKind::Path)) {
@@ -4207,6 +4309,14 @@ void FeatureCommand::takeTarget(const Pick& p)
     to->picks = {t};
     to->stored = Json();
     to->repicked = true;
+    if (m_spec.type == "hole") {
+        m_panel->setActive(to->select);
+        setFilter(to->spec->pick);
+        m_host.status(tr("Hole depth follows %1. Choose Distance to type a depth.").arg(pickName(t)));
+        refresh();
+        schedulePreview();
+        return;
+    }
     const auto plane = profilePlane();
     const Values v = values();
     const bool plain = m_editing.empty() && get(v, "start") == "profile" &&
@@ -4740,7 +4850,8 @@ std::optional<FeatureCommand::Pick> FeatureCommand::pickFromHit(PickKind kind, c
                     return p;
                 }
             }
-            p.value = {{"face", face}};   // a face's outline, extruded (lofted)
+            p.value = m_spec.type == "extrude" && (!spec || spec->key == "profiles")
+                        ? faceProfile(face, last, m_host.sketchShown) : Json{{"face", face}};
             return p;
         }
         if (kind == PickKind::JointOrigin || kind == PickKind::Faces || kind == PickKind::EdgesFaces || kind == PickKind::Plane || kind == PickKind::Target) {
@@ -5210,7 +5321,8 @@ void FeatureCommand::usePick(Field* f, std::optional<Pick> p)
             f->picks.clear();
         smartAfterPicks();
     }
-    if (p->target && f->spec->key == "profiles") {
+    if ((p->target && f->spec->key == "profiles") ||
+        (m_spec.type == "hole" && f->spec->key == "to" && get(values(), "extent") == "distance")) {
         takeTarget(*p);
         return;
     }
@@ -5326,24 +5438,157 @@ void FeatureCommand::usePick(Field* f, std::optional<Pick> p)
         f->picks.push_back(*p);
         if (m_spec.type == "thread" && f->spec->key == "faces" && f->picks.size() == 1)
             threadSizeFromPick(*p);
-        // A single pick done (or a selection full): on to the next selection still empty (Fusion's order).
-        if (!f->spec->multi || (f->spec->maxPicks > 0 && int(f->picks.size()) >= f->spec->maxPicks)) {
-            const Values v = values();
-            bool after = false;
-            for (Field& g : m_fields) {
-                if (&g == f) {
-                    after = true;
-                    continue;
-                }
-                if (after && g.select >= 0 && g.picks.empty() && g.stored.is_null() && !g.spec->optional &&
-                    (!g.spec->shown || g.spec->shown(v))) {
-                    m_panel->setActive(g.select);
-                    setFilter(g.spec->pick);
-                    break;
-                }
+        advanceSelection(f);
+    }
+    if (m_spec.type == "hole")
+        holeAfterPick(f);
+    refresh();
+    schedulePreview();
+}
+
+void FeatureCommand::advanceSelection(Field* f)
+{
+    // A single pick done (or a selection full): on to the next selection still empty (Fusion's order).
+    if (!f->spec->multi || (f->spec->maxPicks > 0 && int(f->picks.size()) >= f->spec->maxPicks)) {
+        const Values v = values();
+        bool after = false;
+        for (Field& g : m_fields) {
+            if (&g == f) {
+                after = true;
+                continue;
+            }
+            if (after && g.select >= 0 && g.picks.empty() && g.stored.is_null() && !g.spec->optional &&
+                (!g.spec->shown || g.spec->shown(v))) {
+                m_panel->setActive(g.select);
+                setFilter(g.spec->pick);
+                break;
             }
         }
     }
+}
+
+bool FeatureCommand::canBoxSelect()
+{
+    const Field* f = activeSelect();
+    // A placement on a face needs a precise click location.
+    return m_pressed && !m_dragging && f && f->spec->key != "_facepts";
+}
+
+void FeatureCommand::selectBox(const cc::render::SelectionBox& box)
+{
+    Field* f = activeSelect();
+    if (!f)
+        return;
+    auto* view = m_viewport->view();
+    const auto kind = f->spec->pick;
+    const bool toggle = box.modifiers.testFlag(Qt::ControlModifier);
+    std::vector<Pick> picks;
+    std::set<std::string> seen;
+    auto collect = [&](Pick p) {
+        if (!p.target && seen.insert(p.value.dump()).second)
+            picks.push_back(std::move(p));
+    };
+    // Keep the identity of each region, even where a sketch lies on a body.
+    if (kind != PickKind::Edges && kind != PickKind::EdgesFaces && kind != PickKind::Faces &&
+        kind != PickKind::Bodies && kind != PickKind::Features)
+        for (const auto& ref : view->boxReferences(box))
+            if (auto p = fromReference(kind, ref))
+                collect(std::move(*p));
+
+    auto filter = m_viewport->selectionFilter();
+    // A face click in Fillet means its whole perimeter. Crossing the middle
+    // of a face must never pull in unrelated edges outside the box.
+    if (kind == PickKind::EdgesFaces)
+        filter.faces = false;
+    if (kind == PickKind::Point || kind == PickKind::JointOrigin)
+        filter.faces = filter.edges = false;
+    if (kind == PickKind::Profiles)
+        filter.vertices = filter.edges = false;
+    if (kind == PickKind::Direction)
+        filter.faces = false;
+    if (picks.empty() || kind == PickKind::Path || kind == PickKind::EdgesProfiles) {
+        for (const auto& item : view->boxItems(box, filter)) {
+            cc::render::PickHit h;
+            h.item = item;
+            h.objectIndex = m_viewport->scene().indexOf(item.object);
+            h.kind = item.kind == cc::render::PickKind::Edge ? cc::render::HitKind::Edge :
+                     item.kind == cc::render::PickKind::Vertex ? cc::render::HitKind::Vertex : cc::render::HitKind::Face;
+            if (kind == PickKind::Profiles && item.kind == cc::render::PickKind::Face) {
+                // There is no click point at which to resolve a particular subregion.
+                auto p = pickFromHit(PickKind::Faces, h);
+                if (!p || !planeOf({{"face", p->value}}))
+                    continue;
+                p->value = m_spec.type == "extrude" && f->spec->key == "profiles"
+                               ? faceProfile(p->value, m_host.last(), m_host.sketchShown) : Json{{"face", p->value}};
+                collect(std::move(*p));
+            } else if (auto p = pickFromHit(kind, h, f->spec)) {
+                if (m_spec.type == "combine" && f->spec->key == "tools")
+                    if (const Field* t = field("target"); t && !t->picks.empty() && t->picks.front().value == p->value)
+                        continue;
+                collect(std::move(*p));
+            }
+        }
+    }
+    if (picks.empty()) {
+        m_host.status(tr("No matching items for %1").arg(f->spec->label));
+        return;
+    }
+    if (!f->spec->multi) {
+        if (picks.size() != 1) {
+            m_host.status(tr("Select just one item for %1").arg(f->spec->label));
+            return;
+        }
+        if (toggle || f->picks.empty() || f->picks.front().value != picks.front().value) {
+            m_pickPoint = {};
+            usePick(f, std::move(picks.front()));
+        }
+        return;
+    }
+    // Update the field as a set. Generate just one preview, irrespective of
+    // how many edges, regions or bodies the user enclosed.
+    adoptStored(*f);
+    const bool initial = m_defaultTaken && f->spec->key == "profiles";
+    const bool grouped = f->spec->pathGroups;
+    if (grouped) {
+        for (const auto& p : picks)
+            groupPick(*f, p, toggle);
+    } else {
+        std::vector<Pick> result = initial && !toggle && !(box.modifiers & Qt::ShiftModifier) ? std::vector<Pick>{} : f->picks;
+        std::set<std::string> present;
+        for (const auto& p : result)
+            present.insert(p.value.dump());
+        if (toggle)
+            std::erase_if(result, [&](const Pick& p) { return seen.count(p.value.dump()); });
+        for (auto& p : picks) {
+            if (present.count(p.value.dump()))
+                continue;
+            if (m_spec.type == "extrude" && f->spec->key == "profiles" && !result.empty()) {
+                const auto a = planeOf(result.front().value), b = planeOf(p.value);
+                if (!a || !b)
+                    continue;
+                const gp_Dir n(a->n[0], a->n[1], a->n[2]);
+                const gp_Vec delta(b->p[0] - a->p[0], b->p[1] - a->p[1], b->p[2] - a->p[2]);
+                if (!n.IsParallel(gp_Dir(b->n[0], b->n[1], b->n[2]), 1e-6) || std::abs(delta.Dot(gp_Vec(n))) >= 1e-4)
+                    continue;
+            }
+            result.push_back(std::move(p));
+        }
+        const int limit = m_spec.solidworksMate && f->spec->key == "_entities" ? 2 : f->spec->maxPicks;
+        if (limit > 0 && int(result.size()) > limit) {
+            m_host.status(tr("%1 takes at most %2 items").arg(f->spec->label).arg(limit));
+            return;
+        }
+        const bool first = f->picks.empty();
+        f->picks = std::move(result);
+        if (first && m_spec.type == "thread" && f->spec->key == "faces" && !f->picks.empty())
+            threadSizeFromPick(f->picks.front());
+    }
+    if (initial)
+        m_defaultTaken = false;
+    m_awaiting = false;
+    f->repicked = true;
+    showNote({});
+    advanceSelection(f);
     if (m_spec.type == "hole")
         holeAfterPick(f);
     refresh();
@@ -5375,18 +5620,6 @@ bool FeatureCommand::mousePress(QMouseEvent* e)
             return true;
         }
     }
-    if (arrowAt(e->position()) == 3) {
-        // The taper's handle: dragged sideways, the angle following.
-        m_dragging = true;
-        m_dragSide = 3;
-        m_stops.clear();
-        m_stopAt = -1;
-        if (const Field* tf = field("taper"); tf && tf->value)
-            m_dragStartText = tf->value->text();
-        m_previewTimer->setInterval(180);
-        m_viewport->view()->setCursor(Qt::ClosedHandCursor);
-        return true;
-    }
     if (const int side = arrowAt(e->position())) {
         // An arrow: dragged along its line, its side's distance following.
         auto dist = side == 2 ? distance2Value() : distanceValue();
@@ -5411,6 +5644,13 @@ bool FeatureCommand::mousePress(QMouseEvent* e)
         }
         m_dragging = true;
         m_dragSide = side;
+        // These handles depend on the selection, not the distance or radius.
+        // Reuse the model-space frame for picking, stops, stretch and drawing.
+        if (m_spec.type == "extrude" || m_spec.type == "fillet" || m_spec.type == "chamfer") {
+            QVector3D base, dir;
+            if (arrowFrame(base, dir))
+                m_dragFrame = std::make_pair(base, dir);
+        }
         if (m_spec.dial)
             m_dialPrev = dialAngle(e->position());
         if (const Field* df = field(dragKey()); df && df->value)
@@ -5465,24 +5705,6 @@ bool FeatureCommand::mouseMove(QMouseEvent* e)
             if (radius->text() != text)
                 radius->setText(text);
         }
-        return true;
-    }
-    if (m_dragging && m_dragSide == 3) {
-        // The taper: whole degrees (Alt or Ctrl: tenths), short of the walls standing flat.
-        const bool free = freeDrag(e->modifiers());
-        // Short of the sides meeting across the profile (in) or closing its smallest hole (out).
-        const auto [lo, hi] = taperLimits(double(m_taperSpan.length()));
-        double deg = std::clamp(taperAngle(e->position()), lo, hi);
-        deg = free ? std::clamp(std::round(deg * 10) / 10, std::ceil(lo * 10) / 10, std::floor(hi * 10) / 10)
-                   : std::clamp(std::round(deg), std::min(0.0, std::ceil(lo)), std::max(0.0, std::floor(hi)));
-        if (Field* tf = field("taper"); tf && tf->value) {
-            const QString text = draggedText(deg, free ? 0.1 : 1.0, "deg");
-            if (tf->value->text() != text) {
-                tf->value->setText(text);
-                requestAsyncPreview();
-            }
-        }
-        updateArrow();
         return true;
     }
     if (m_dragging) {
@@ -5556,9 +5778,26 @@ bool FeatureCommand::mouseMove(QMouseEvent* e)
         Field* df = field(dragKey());
         const QString text = draggedText(t, step, df ? df->spec->unit : "mm");
         if (Field* f = df; f && f->value && f->value->text() != text) {
-            f->value->setText(text);
-            stretchPreview();                   // the tool follows at once
-            requestAsyncPreview();              // the exact result (the cut) as fast as it's built
+            if (m_spec.type == "extrude" || m_spec.type == "fillet" || m_spec.type == "chamfer") {
+                // The scalar changed, not the selection. Avoid rebuilding the
+                // pick lists, visibility, highlights and dialog layout per pixel.
+                const QSignalBlocker quiet(f->value);
+                f->value->setText(text);
+                updateArrow();
+                schedulePreview();
+            } else {
+                f->value->setText(text);
+            }
+            autoOperation();
+            stretchPreview();
+            // A straight extrusion already follows the cursor on the GPU.
+            // Rebuild on a direction change, pause or release. Other tools
+            // share a bounded stream of exact worker previews while dragging.
+            const bool stretching = m_spec.type == "extrude" && m_previewing && m_previewStretchable &&
+                                    m_previewDist * t > 0 && m_dragSide == 1 && !m_probeBusy &&
+                                    m_previewProblem.isEmpty();
+            if (!stretching && !m_dragPreviewTimer->isActive())
+                m_dragPreviewTimer->start(32);
         } else {
             updateArrow();   // (the stop's outline, as the mouse comes and goes)
         }
@@ -5609,6 +5848,8 @@ bool FeatureCommand::mouseRelease(QMouseEvent* e)
 {
     if (e->button() == Qt::LeftButton && m_dragging) {
         m_dragging = false;
+        m_dragPreviewTimer->stop();
+        m_dragFrame.reset();
         m_midDrag = -1;
         m_stops.clear();
         m_stopAt = -1;
@@ -5654,6 +5895,19 @@ bool FeatureCommand::wantsKey(QKeyEvent* e)
 
 bool FeatureCommand::eventFilter(QObject* o, QEvent* e)
 {
+    // Arm picking only on an explicit click. Auto-focus must leave placement alone. Keep Distance
+    // until a pick succeeds: typing in the field runs refresh(), restoring the visible pick field.
+    if (m_spec.type == "hole" && e->type() == QEvent::MouseButtonPress &&
+        static_cast<QMouseEvent*>(e)->button() == Qt::LeftButton && (o == field("depth")->value || o == m_valueBox)) {
+        const Values v = values();
+        const Json& places = get(v, get(v, "_placement") == "face" ? "_facepts" : "_points");
+        if (get(v, "extent") == "distance" && places.is_array() && !places.empty()) {
+            Field* target = field("to");
+            m_panel->setActive(target->select);
+            setFilter(target->spec->pick);
+            m_host.status(tr("Type a hole depth or pick a face, plane or vertex."));
+        }
+    }
     if (e->type() == QEvent::MouseButtonRelease && o->property("mateRow").isValid()) {
         const size_t i = size_t(o->property("mateRow").toInt());
         QTimer::singleShot(0, this, [this, i] { takeBackMate(i); });   // (its row is rebuilt)
@@ -5864,8 +6118,8 @@ bool FeatureCommand::dialogKey(int key, bool apply)
     }
     static const std::map<int, std::string> extents = {{Qt::Key_A, "all"}, {Qt::Key_N, "next"}, {Qt::Key_B, "body"},
                                                        {Qt::Key_O, "to"}, {Qt::Key_D, "distance"}};
-    if (extrude && (key & int(Qt::ShiftModifier)))
-        if (auto it = extents.find(key & ~int(Qt::ShiftModifier)); it != extents.end()) {
+    if ((extrude || m_spec.type == "hole") && (key & int(Qt::ShiftModifier)))
+        if (auto it = extents.find(key & ~int(Qt::ShiftModifier)); it != extents.end() && (extrude || it->second != "body")) {
             Field* f = field("extent");
             if (!shown(f))
                 return false;
@@ -5873,7 +6127,8 @@ bool FeatureCommand::dialogKey(int key, bool apply)
                 for (size_t i = 0; i < f->spec->choices.size(); ++i)
                     if (f->spec->choices[i].second == it->second && int(i) < f->choice->count())
                         f->choice->setCurrentIndex(int(i));
-                say(f, tr("Shift+A through all, N up to next, B up to body, O up to object, D distance"));
+                say(f, extrude ? tr("Shift+A through all, N up to next, B up to body, O up to object, D distance")
+                               : tr("Shift+A all, N to next, O to object, D distance"));
             }
             return true;
         }
@@ -5952,11 +6207,13 @@ bool FeatureCommand::abortDrag()
     if (!m_dragging)
         return false;
     m_dragging = false;
+    m_dragPreviewTimer->stop();
+    m_dragFrame.reset();
     m_stops.clear();
     m_stopAt = -1;
     if (m_dragSide == 4 && m_midDrag >= 0 && size_t(m_midDrag) < m_mids.size() && handleRadius(m_midDrag))
         (m_midDragSlide ? m_mids[size_t(m_midDrag)].at : handleRadius(m_midDrag))->setText(m_dragStartText);
-    else if (Field* f = field(m_dragSide == 3 ? std::string("taper") : dragKey()); f && f->value)
+    else if (Field* f = field(dragKey()); f && f->value)
         f->value->setText(m_dragStartText);
     m_midDrag = -1;
     m_viewport->view()->unsetCursor();
@@ -6047,12 +6304,16 @@ void FeatureCommand::schedulePreview()
     m_previewTimer->start();
 }
 
-void FeatureCommand::previewNow()
+void FeatureCommand::previewNow(bool sceneReset)
 {
+    // Scripted input synchronizes the document before each event. A current
+    // preview is already in the scene unless that synchronization replaced it.
+    if (!sceneReset && !m_previewTimer->isActive() && !m_asyncBusy && !m_asyncPending)
+        return;
     if (m_dragging) {
         // The arrow held: the last preview again (the scene was rebuilt), stretched to the
         // distance now, as the user sees it; the exact one when the mouse pauses.
-        if (m_previewing && m_lastPreview) {
+        if (sceneReset && m_previewing && m_lastPreview) {
             m_host.showPreview(m_lastPreview, m_previewFeature);
             stretchPreview();
         }
@@ -6151,6 +6412,16 @@ void FeatureCommand::previewArrived(const cc::doc::RegenResultPtr& r, const std:
         m_previewStretchable = arrowFrame(b, dvec) && get(v, "extent") == "distance" &&
                                (m_spec.type == "hole" || get(v, "direction") == "one" || get(v, "direction") == "symmetric") &&
                                !(sec.is_array() && !sec.empty());
+        if (m_previewStretchable && m_spec.type == "extrude" && r && r->finalState) {
+            const auto it = r->finalState->tools.find(m_previewFeature);
+            if (it != r->finalState->tools.end() && it->second.op == "cut") {
+                TopExp_Explorer solids(it->second.shape.shape, TopAbs_SOLID);
+                if (solids.More())
+                    solids.Next();
+                // Stretching separated spans would move a wall into the gap.
+                m_previewStretchable = !solids.More();
+            }
+        }
         m_previewDist = dist;
     }
     if (m_dragging)
@@ -6370,12 +6641,17 @@ std::optional<double> FeatureCommand::distanceValue() const
 
 bool FeatureCommand::arrowFrame(QVector3D& base, QVector3D& dir) const
 {
+    if (m_dragFrame) {
+        base = m_dragFrame->first;
+        dir = m_dragFrame->second;
+        return true;
+    }
     if (m_spec.type != "extrude")
         return !m_arrowKey.empty() && toolFrame(base, dir);
-    const auto last = m_host.last();
-    if (!last || !last->finalState)
+    const auto before = baseState();
+    if (!before)
         return false;
-    const auto& st = *last->finalState;
+    const auto& st = *before;
     const Values v = values();
     if (has(v, "along") || get(v, "start") == "surface" || get(v, "start") == "vertex")
         return false;
@@ -6384,12 +6660,20 @@ bool FeatureCommand::arrowFrame(QVector3D& base, QVector3D& dir) const
     const Json& pr = get(v, "profiles");
     if (pr.is_array() && !pr.empty()) {
         first = pr[0];
+        // The kernel takes the sketch normal whenever regions and faces mix.
+        for (const auto& pick : pr)
+            if (pick.contains("sketch")) {
+                first = pick;
+                break;
+            }
     } else if (pr.is_object() && pr.contains("sketch")) {
         if (pr.contains("regions") && pr["regions"].is_array() && !pr["regions"].empty())
             first = {{"sketch", pr["sketch"]}, {"at", pr["regions"][0].value("at", Json())}};
         else if (pr.contains("at") && pr["at"].is_array() && !pr["at"].empty())
             first = {{"sketch", pr["sketch"]}, {"at", pr["at"][0]}};
     }
+    if (!first.is_object() && pr.is_object() && pr.contains("faces") && !pr["faces"].empty())
+        first = {{"face", asTopo(st, pr["faces"][0])}};
     if (!first.is_object())
         return false;
     gp_Pnt p;
@@ -6419,9 +6703,7 @@ bool FeatureCommand::arrowFrame(QVector3D& base, QVector3D& dir) const
         GProp_GProps g;
         BRepGProp::SurfaceProperties(face, g);
         p = g.CentreOfMass();
-        n = su.Plane().Axis().Direction();
-        if (face.Orientation() == TopAbs_REVERSED)
-            n.Reverse();
+        n = cc::doc::extrudeFaceNormal(face);
     } else {
         return false;
     }
@@ -7336,8 +7618,10 @@ void FeatureCommand::updateRevolveArc()
         box->move(m_viewport->activeRect().topLeft() + pos);
         box->setProperty("arrowFrom", px);
         box->setProperty("arrowTo", px);
-        box->show();
-        box->raise();
+        if (!box->isVisible()) {
+            box->show();
+            box->raise();
+        }
     };
     if (m_arrowShown)
         place(m_valueBox, h1, m_arrowKey);
@@ -7861,7 +8145,7 @@ void FeatureCommand::updateArrow()
     QVector3D base, dir;
     const Values v = values();
     auto dist = distanceValue();
-    m_arrowShown = m_arrow2Shown = m_taperShown = false;
+    m_arrowShown = m_arrow2Shown = false;
     const bool shownField = [&] {
         for (const Field& f : m_fields)
             if (f.spec->key == m_arrowKey)
@@ -7901,31 +8185,11 @@ void FeatureCommand::updateArrow()
     auto arrow = [&](const QVector3D& at, double dd, const QVector3D& sideDir, bool hot, QPointF& from, QPointF& to) {
         const QVector3D tip = at + sideDir * float(dd);
         const QVector3D adir = dd < 0 ? -sideDir : sideDir;
-        // Its size: pixels, whatever the zoom (across the view at the tip).
-        QVector3D u = QVector3D::crossProduct(adir, m_viewport->camera().forward());
-        if (u.lengthSquared() < 1e-8)
-            u = QVector3D::crossProduct(adir, QVector3D(1, 0, 0));
-        if (u.lengthSquared() < 1e-8)
-            u = QVector3D::crossProduct(adir, QVector3D(0, 1, 0));
-        u.normalize();
-        QPointF a, b;
-        if (!view->toPixels(tip, a) || !view->toPixels(tip + u, b))
-            return false;
-        const double pxPerMm = std::hypot(a.x() - b.x(), a.y() - b.y());
-        if (pxPerMm <= 1e-6)
-            return false;
-        const float L = float(64 / pxPerMm), H = float(18 / pxPerMm), W = float(7 / pxPerMm);
-        const QVector3D end = tip + adir * L, apex = end + adir * H;
-        const QVector3D u2 = QVector3D::crossProduct(adir, u).normalized();
         const QColor c = hot ? theme::pal().hot : theme::pal().manipulator;
+        if (!dragarrow::draw(*view, &o, tip, adir, c, from, to))
+            return false;
         o.lines.push_back({at, tip, theme::withAlpha(c, 150 / 255.0), 1.2f, true});
-        o.lines.push_back({tip, end, c, 3.f});
-        o.triangles.push_back({end + u * W, end - u * W, apex, c});
-        o.triangles.push_back({end + u2 * W, end - u2 * W, apex, c});
-        o.points.push_back({tip, c, 8.f, true, true, theme::pal().pointFill});
-        if (hot)
-            o.points.push_back({tip, Qt::transparent, 16.f, false, true, c});   // (SolidCraft's 8 px ring: it's held)
-        return view->toPixels(tip, from) && view->toPixels(apex, to);
+        return true;
     };
     // A value box by an arrow's head (Fusion's): just beyond it along the arrow, so it covers
     // neither the arrow nor the model it points from; else beside the head, else by the start;
@@ -7965,8 +8229,10 @@ void FeatureCommand::updateArrow()
         box->move(m_viewport->activeRect().topLeft() + at.topLeft().toPoint());
         box->setProperty("arrowFrom", from);   // (for scripts: where to take the arrow)
         box->setProperty("arrowTo", to);
-        box->show();
-        box->raise();
+        if (!box->isVisible()) {
+            box->show();
+            box->raise();
+        }
     };
     double dd = *dist;
     if (get(v, "direction") == "symmetric" && get(v, "measure") == "whole")
@@ -7981,41 +8247,6 @@ void FeatureCommand::updateArrow()
                 m_valueBox->hide();   // (no distance to type)
         } else {
             place(m_valueBox, from, to, m_arrowKey.c_str(), !m_typing);
-        }
-    }
-    // Extrude's taper handle (SolidCraft's): a ring 40 px to the side of the arrow's base, joined by a dashed line along the
-    // extrude to the tip's side; dragged sideways it tilts the walls (whole degrees; Alt or Ctrl: tenths).
-    m_taperShown = false;
-    if (m_spec.type == "extrude" && m_arrowShown && std::abs(dd) > 1e-9) {
-        QVector3D cr = m_viewport->camera().right();
-        QVector3D e = cr - dir * QVector3D::dotProduct(cr, dir);
-        QPointF p0, p1;
-        if (e.lengthSquared() > 1e-8 && (e.normalize(), true) && view->toPixels(base, p0) && view->toPixels(base + e, p1)) {
-            const double pxPerMm = std::hypot(p1.x() - p0.x(), p1.y() - p0.y());
-            double ang = 0;
-            if (const Field* tf = field("taper"); tf && tf->value) {
-                static const QRegularExpression num(QStringLiteral("^\\s*([-+]?(\\d+\\.?\\d*|\\.\\d+))\\s*(deg|°)?\\s*$"));
-                const auto m = num.match(tf->value->text());
-                if (m.hasMatch())
-                    ang = m.captured(1).toDouble();
-            }
-            if (pxPerMm > 1e-6) {
-                m_taperFoot = base - e * float(40 / pxPerMm);
-                m_taperSpan = dir * float(dd);
-                m_taperLean = -e;   // (away from the arrow: outward, wider)
-                const double l = std::abs(dd);
-                const QVector3D end = m_taperFoot + m_taperSpan + m_taperLean * float(l * std::clamp(std::tan(ang * 3.14159265358979323846 / 180), -10.0, 10.0));
-                QPointF es;
-                if (view->toPixels(end, es)) {
-                    const bool hot = m_arrowHover == 3 || (m_dragging && m_dragSide == 3);
-                    const QColor c = hot ? theme::pal().hot : theme::pal().manipulator;
-                    o.lines.push_back({m_taperFoot, end, c, 1.2f, true});
-                    o.points.push_back({end, theme::pal().pointFill, hot ? 13.f : 10.f, true, true, c});
-                    o.points.push_back({end, Qt::transparent, hot ? 15.f : 12.f, false, true, c});
-                    m_taperAt = es;
-                    m_taperShown = true;
-                }
-            }
         }
     }
     // A second arrow (Extrude's Two Sides the other way, a pattern's Direction 2, a two-distance chamfer's other face): its
@@ -8083,7 +8314,6 @@ Json FeatureCommand::inspect() const
     j["stop"] = m_stopAt >= 0 && size_t(m_stopAt) < m_stops.size() ? Json(m_stops[size_t(m_stopAt)].distance) : Json();
     j["arrow"] = m_arrowShown ? Json::array({m_arrowFrom.x(), m_arrowFrom.y(), m_arrowTo.x(), m_arrowTo.y()}) : Json();
     j["arrow2"] = m_arrow2Shown ? Json::array({m_arrow2From.x(), m_arrow2From.y(), m_arrow2To.x(), m_arrow2To.y()}) : Json();
-    j["taper"] = m_taperShown ? Json::array({m_taperAt.x(), m_taperAt.y()}) : Json();
     {
         QVector3D b, d;
         if (const_cast<FeatureCommand*>(this)->arrowFrame(b, d))
@@ -8432,18 +8662,10 @@ void FeatureCommand::armValueBox()
 int FeatureCommand::arrowAt(QPointF p) const
 {
     auto near = [&](const QPointF& from, const QPointF& to) {
-        const QPointF ab = to - from;
-        const double len2 = ab.x() * ab.x() + ab.y() * ab.y();
-        double t = len2 > 0 ? ((p.x() - from.x()) * ab.x() + (p.y() - from.y()) * ab.y()) / len2 : 0;
-        t = std::clamp(t, 0.0, 1.0);
-        const QPointF q = from + ab * t;
-        // Looking along a linear arrow leaves only its 8 px marker. A 9 px invisible hit area around that collapsed
-        // axis stole nearby profile clicks (the B in sketch text AB), so clicking another letter could not deselect it.
-        const double radius = m_spec.dial ? 11 : len2 < 4 ? 4 : 9;
-        return std::hypot(q.x() - p.x(), q.y() - p.y()) <= radius;
+        if (m_spec.dial)
+            return std::hypot(p.x() - from.x(), p.y() - from.y()) <= 11;
+        return dragarrow::hit(p, from, to);
     };
-    if (m_taperShown && std::hypot(p.x() - m_taperAt.x(), p.y() - m_taperAt.y()) <= 8)
-        return 3;   // (the taper's ring: over the arrow's line, it's the one meant)
     if (bool slide = false; midHandleAt(p, &slide) >= 0)
         return 4;   // (a variable fillet's mid point)
     if (m_arrowShown && near(m_arrowFrom, m_arrowTo))
@@ -8451,113 +8673,6 @@ int FeatureCommand::arrowAt(QPointF p) const
     if (m_arrow2Shown && near(m_arrow2From, m_arrow2To))
         return 2;
     return 0;
-}
-
-std::pair<double, double> FeatureCommand::taperLimits(double height) const
-{
-    constexpr double kMax = 89.0;
-    std::string key;
-    picksFaces(false, &key, true);
-    if (key.empty())
-        return {-kMax, kMax};
-    if (key != m_radiiKey) {
-        m_radiiKey = key;
-        double inward = 1e300, outward = 1e300;
-        const TopoDS_Shape faces = picksFaces(false, nullptr);
-        for (TopExp_Explorer fx(faces, TopAbs_FACE); fx.More(); fx.Next()) {
-            const TopoDS_Face face = TopoDS::Face(fx.Current());
-            BRepAdaptor_Surface su(face, false);
-            if (su.GetType() != GeomAbs_Plane)
-                continue;
-            const gp_Ax3 frame = su.Plane().Position();
-            auto flat = [&](const gp_Pnt& p) {
-                const gp_Vec v(frame.Location(), p);
-                return std::array<double, 2>{v.Dot(gp_Vec(frame.XDirection())), v.Dot(gp_Vec(frame.YDirection()))};
-            };
-            // Each wire as segments in the plane.
-            using Seg = std::array<double, 4>;
-            std::vector<std::vector<Seg>> wires;
-            // (The wire round the others: OCCT's OuterWire goes by the parameters and hands back a hole on reversed faces.)
-            const TopoDS_Wire outer = cc::doc::outerWireOf(face);
-            int outerAt = -1;
-            for (TopExp_Explorer wx(face, TopAbs_WIRE); wx.More(); wx.Next()) {
-                std::vector<Seg> segs;
-                for (TopExp_Explorer ex(wx.Current(), TopAbs_EDGE); ex.More(); ex.Next()) {
-                    try {
-                        BRepAdaptor_Curve cu(TopoDS::Edge(ex.Current()));
-                        const int n = cu.GetType() == GeomAbs_Line ? 1 : 16;
-                        auto a = flat(cu.Value(cu.FirstParameter()));
-                        for (int k = 1; k <= n; ++k) {
-                            const auto b = flat(cu.Value(cu.FirstParameter() + (cu.LastParameter() - cu.FirstParameter()) * k / n));
-                            segs.push_back({a[0], a[1], b[0], b[1]});
-                            a = b;
-                        }
-                    } catch (const Standard_Failure&) {
-                    }
-                }
-                if (wx.Current().IsSame(outer))
-                    outerAt = int(wires.size());
-                wires.push_back(std::move(segs));
-            }
-            // The largest circle inside the region the segments bound (even-odd), on a grid: its radius.
-            auto inradius = [](const std::vector<const std::vector<Seg>*>& ws) {
-                double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
-                for (const auto* w : ws)
-                    for (const Seg& s : *w)
-                        x0 = std::min({x0, s[0], s[2]}), x1 = std::max({x1, s[0], s[2]}), y0 = std::min({y0, s[1], s[3]}), y1 = std::max({y1, s[1], s[3]});
-                double best = 0;
-                constexpr int N = 40;
-                for (int i = 0; i < N; ++i)
-                    for (int j = 0; j < N; ++j) {
-                        const double x = x0 + (x1 - x0) * (i + 0.5) / N, y = y0 + (y1 - y0) * (j + 0.5) / N;
-                        bool inside = false;
-                        double d = 1e300;
-                        for (const auto* w : ws)
-                            for (const Seg& s : *w) {
-                                if ((s[1] > y) != (s[3] > y) && x < s[0] + (y - s[1]) * (s[2] - s[0]) / (s[3] - s[1]))
-                                    inside = !inside;
-                                const double dx = s[2] - s[0], dy = s[3] - s[1], l2 = dx * dx + dy * dy;
-                                const double t = l2 > 0 ? std::clamp(((x - s[0]) * dx + (y - s[1]) * dy) / l2, 0.0, 1.0) : 0.0;
-                                d = std::min(d, std::hypot(x - s[0] - t * dx, y - s[1] - t * dy));
-                            }
-                        if (inside)
-                            best = std::max(best, d);
-                    }
-                return best;
-            };
-            std::vector<const std::vector<Seg>*> all;
-            for (const auto& w : wires)
-                all.push_back(&w);
-            if (const double r = inradius(all); r > 0)
-                inward = std::min(inward, r);
-            for (size_t i = 0; i < wires.size(); ++i)
-                if (int(i) != outerAt)
-                    if (const double r = inradius({&wires[i]}); r > 0)
-                        outward = std::min(outward, r);
-        }
-        m_radii = {inward, outward};
-    }
-    if (!(height > 1e-9))
-        return {-kMax, kMax};
-    auto at = [&](double r) { return r >= 1e299 ? kMax : std::min(kMax, std::atan(0.99 * r / height) * 180.0 / 3.14159265358979323846); };
-    return {-at(m_radii.first), at(m_radii.second)};
-}
-
-double FeatureCommand::taperAngle(QPointF logical) const
-{
-    // Where the mouse's ray comes nearest the line across the extrude at the tip's height (along the lean): the angle that
-    // leans the handle there.
-    const QVector3D at = m_taperFoot + m_taperSpan, dir = m_taperLean;
-    QVector3D o, r;
-    m_viewport->camera().rayAt(logical * m_viewport->view()->devicePixelRatio(), o, r);
-    r.normalize();
-    const QVector3D w0 = at - o;
-    const double b = QVector3D::dotProduct(dir, r), d = QVector3D::dotProduct(dir, w0), e = QVector3D::dotProduct(r, w0);
-    const double den = 1 - b * b;
-    if (std::abs(den) < 1e-6)
-        return 0;
-    const double s = (b * e - d) / den;
-    return std::atan2(s, double(m_taperSpan.length())) * 180.0 / 3.14159265358979323846;
 }
 
 double FeatureCommand::lineParam(QPointF logical, int side) const
@@ -8653,6 +8768,8 @@ QString FeatureCommand::pickName(const Pick& p) const
                 return QStringLiteral("%1 %2 \u00b7 %3").arg(word).arg(r.topo.front() + 1).arg(bodyName(r.body));
             return tr("%1 (not found) \u00b7 %2").arg(word, bodyName(v.value("body", "")));
         }
+    if (v.contains("outside") && !v["outside"].empty())
+        return tr("Face outside sketch · %1").arg(bodyName(v["face"].value("body", "")));
     if (v.contains("face") && v["face"].is_object())
         return tr("Face %1 \u00b7 %2").arg(v["face"].value("topo", 0) + 1).arg(bodyName(v["face"].value("body", "")));
     if (v.contains("kind") && v.contains("body")) {
@@ -8854,6 +8971,13 @@ TopoDS_Shape FeatureCommand::picksFaces(bool secondary, std::string* keyOut, boo
     // ({"sketch", "regions": [{"at"}, ...]} / {"sketch", "at": [[u, v], ...]}): one per profile.
     Json pr = Json::array();
     auto take = [&](const Json& o) {
+        if (o.is_object() && o.contains("faces")) {
+            const auto groups = o.value("outside", Json::array());
+            for (size_t i = 0; i < o["faces"].size(); ++i)
+                pr.push_back({{"face", o["faces"][i]}, {"outside", i < groups.size() ? groups[i] : Json::array()}});
+            if (!o.contains("sketch"))
+                return;
+        }
         if (o.is_object() && o.contains("sketch") && o.contains("regions") && o["regions"].is_array()) {
             for (const Json& r : o["regions"])
                 pr.push_back({{"sketch", o["sketch"]}, {"at", r.value("at", Json())}});
@@ -8885,7 +9009,10 @@ TopoDS_Shape FeatureCommand::picksFaces(bool secondary, std::string* keyOut, boo
         *keyOut = key;
     if (keyOnly)
         return {};   // (the key's enough)
-    const auto& st = *last->finalState;
+    const auto before = baseState();
+    if (!before)
+        return {};
+    const auto& st = *before;
     BRep_Builder bb;
     TopoDS_Compound out;
     bb.MakeCompound(out);
@@ -8915,7 +9042,14 @@ TopoDS_Shape FeatureCommand::picksFaces(bool secondary, std::string* keyOut, boo
         }
         if (face.IsNull())
             continue;
-        bb.Add(out, BRepBuilderAPI_Copy(face).Shape());   // (the model's shapes are shared)
+        try {
+            for (const auto& region : cc::doc::outsideProfiles(st, face, p.value("outside", Json::array())))
+                bb.Add(out, BRepBuilderAPI_Copy(region).Shape());
+        } catch (const Standard_Failure&) {
+            return {};
+        } catch (const std::exception&) {
+            return {};
+        }
         any = true;
     }
     return any ? TopoDS_Shape(out) : TopoDS_Shape();
@@ -9231,7 +9365,10 @@ std::optional<FeatureCommand::PickPlane> FeatureCommand::planeOf(const Json& pic
     const auto last = m_host.last();
     if (!last || !last->finalState || !pick.is_object())
         return std::nullopt;
-    const auto& st = *last->finalState;
+    const auto before = baseState();
+    if (!before)
+        return std::nullopt;
+    const auto& st = *before;
     gp_Pnt p;
     gp_Dir n;
     if (pick.contains("sketch") && pick.contains("at")) {
@@ -9255,9 +9392,7 @@ std::optional<FeatureCommand::PickPlane> FeatureCommand::planeOf(const Json& pic
         GProp_GProps g;
         BRepGProp::SurfaceProperties(face, g);
         p = g.CentreOfMass();
-        n = su.Plane().Axis().Direction();
-        if (face.Orientation() == TopAbs_REVERSED)
-            n.Reverse();
+        n = cc::doc::extrudeFaceNormal(face);
     } else {
         return std::nullopt;
     }
@@ -9283,7 +9418,8 @@ bool FeatureCommand::readyToPreview(const Values& v) const
     }
     if (anySelect && !anyPicked && m_spec.type != "helix" && m_spec.type != "gear" && m_spec.type != "curve" && m_spec.type != "enclosure")   // (a helix or gear stands on XY till a plane is picked: shown at once)
         return false;
-    if (!m_arrowKey.empty() && (m_spec.type != "extrude" || (get(v, "extent") == "distance" && get(v, "direction") != "two")) &&
+    if (!m_arrowKey.empty() && (m_spec.type != "hole" || get(v, "extent") == "distance") &&
+        (m_spec.type != "extrude" || (get(v, "extent") == "distance" && get(v, "direction") != "two")) &&
         distanceValue().value_or(1.0) == 0.0)
         return false;
     return true;
@@ -9501,7 +9637,7 @@ void FeatureCommand::commit()
                               : tr("%1 added, with a warning: %2  (double-click it on the timeline to change it)").arg(name, m_previewWarning));
             // The depth for the next extrude (SolidWorks'): this one's size (its direction is
             // the flip's, and a cut's depth goes into the material by itself).
-            if (!m_arrowKey.empty() && (m_spec.type != "extrude" || get(values(), "extent") == "distance")) {
+            if (!m_arrowKey.empty() && ((m_spec.type != "extrude" && m_spec.type != "hole") || get(values(), "extent") == "distance")) {
                 if (const auto dist = distanceValue(); dist && std::abs(*dist) > 1e-9)
                     QSettings().setValue(m_spec.type == "extrude" ? QStringLiteral("extrude/lastDistance")
                                                                  : QString::fromStdString(m_spec.type + "/last_" + m_arrowKey),
@@ -9770,8 +9906,10 @@ void FeatureCommand::addHoleRefs(cc::render::Overlay& o)
         at.moveTop(std::clamp(at.top(), 4.0, std::max(4.0, m_viewport->view()->height() - hh - 4)));
         box->move(m_viewport->activeRect().topLeft() + at.topLeft().toPoint());
         box->setProperty("foot", fpx);
-        box->show();
-        box->raise();
+        if (!box->isVisible()) {
+            box->show();
+            box->raise();
+        }
     }
 }
 
@@ -10257,32 +10395,16 @@ void FeatureCommand::addFilletMids(cc::render::Overlay& o)
             continue;
         toPlaced(&b, &d);
         const QVector3D tip = b + d * float(*r);
-        QVector3D u = QVector3D::crossProduct(d, m_viewport->camera().forward());
-        if (u.lengthSquared() < 1e-8)
-            u = QVector3D::crossProduct(d, QVector3D(1, 0, 0));
-        u.normalize();
-        QPointF a, c, sp;
-        if (!view->toPixels(tip, a) || !view->toPixels(tip + u, c) || !view->toPixels(b, sp))
-            continue;
-        const double pxPerMm = std::hypot(a.x() - c.x(), a.y() - c.y());
-        if (pxPerMm <= 1e-6)
-            continue;
         const bool hot = m_midDrag == i;
         const QColor col = hot ? theme::pal().hot : theme::pal().manipulator;
-        // Its radius arrow (as the main one, a little shorter), from the edge out of the corner.
-        const float L = float(44 / pxPerMm), H = float(14 / pxPerMm), W = float(6 / pxPerMm);
-        const QVector3D end = tip + d * L, apex = end + d * H;
-        const QVector3D u2 = QVector3D::crossProduct(d, u).normalized();
+        MidHandle& h = m_midHandles[size_t(i)];
+        h.shown = view->toPixels(b, h.slide) &&
+                  dragarrow::draw(*view, &o, tip, d, col, h.arrowFrom, h.arrowTo, 0.8f);
+        if (!h.shown)
+            continue;
         o.lines.push_back({b, tip, theme::withAlpha(col, 150 / 255.0), 1.2f, true});
-        o.lines.push_back({tip, end, col, 2.5f});
-        o.triangles.push_back({end + u * W, end - u * W, apex, col});
-        o.triangles.push_back({end + u2 * W, end - u2 * W, apex, col});
-        o.points.push_back({tip, col, 7.f, true, true, theme::pal().pointFill});
         // Its place on the edge: a dot that slides along it (a spline's control: where it stands, fixed).
         o.points.push_back({b, theme::pal().appBar, spline ? 7.f : hot && m_midDragSlide ? 12.f : 10.f, true, true, col});
-        MidHandle& h = m_midHandles[size_t(i)];
-        h.slide = sp;
-        h.shown = view->toPixels(tip, h.arrowFrom) && view->toPixels(apex, h.arrowTo);
     }
 }
 
@@ -10298,11 +10420,7 @@ int FeatureCommand::midHandleAt(QPointF p, bool* slide) const
         const MidHandle& h = m_midHandles[i];
         if (!h.shown)
             continue;
-        const QPointF ab = h.arrowTo - h.arrowFrom;
-        const double len2 = ab.x() * ab.x() + ab.y() * ab.y();
-        const double t = std::clamp(len2 > 0 ? ((p.x() - h.arrowFrom.x()) * ab.x() + (p.y() - h.arrowFrom.y()) * ab.y()) / len2 : 0.0, 0.0, 1.0);
-        const QPointF q = h.arrowFrom + ab * t;
-        if (std::hypot(q.x() - p.x(), q.y() - p.y()) <= 9) {
+        if (dragarrow::hit(p, h.arrowFrom, h.arrowTo, 0.8f)) {
             *slide = false;
             return int(i);
         }

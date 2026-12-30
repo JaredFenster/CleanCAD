@@ -52,6 +52,7 @@
 #include "cc/ui/SketchEditor.h"
 #include "cc/ui/SketchStyle.h"
 #include "cc/ui/Theme.h"
+#include "ViewportColours.h"
 #include "cc/ui/Timeline.h"
 #include "cc/ui/ViewTools.h"
 
@@ -86,6 +87,7 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QFontMetrics>
+#include <QLineF>
 #include <QPointer>
 #include <QTimer>
 #include <QQuaternion>
@@ -98,13 +100,12 @@
 #include <QVBoxLayout>
 
 #include "cc/sketch/Solver.h"
+#include "SketchDrag.h"
 
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <TopExp_Explorer.hxx>
-#include <BRep_Builder.hxx>
 #include <TopoDS.hxx>
-#include <TopoDS_Compound.hxx>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -185,6 +186,8 @@ cc::render::ViewWindow::HighlightStyle highlightStyle()
     s.referenceHover = p.referenceHover;
     s.referenceSelect = p.referenceSelect;
     s.edge = p.bodyEdge;
+    s.previewCut = p.previewCut;
+    s.previewCutEdge = p.previewCutEdge;
     s.windowBox = p.windowBox;
     s.crossingBox = p.crossingBox;
     s.orbitPivot = p.orbitPivot;
@@ -1637,7 +1640,8 @@ void MainWindow::buildSolidTab()
     m_modelTabs.push_back(m_solidTab);
 
     RibbonGroup* create = m_solidTab->addGroup(tr("Create"));
-    create->addBig(commandId("new_component", tr("New Component"), "component"));
+    // Pinned under Assemble. Keep it in Create's menu and honour existing pins.
+    create->addMenu(commandId("new_component", tr("New Component"), "component"));
     create->addBig(commandId("create_sketch", tr("Create Sketch"), "sketch", [this] { chooseSketchPlane(); }, {},
                            tr("Creates a new sketch on a plane")));
     menuOnly(create, {{tr("Create Base Feature"), "base-feature"}});
@@ -1775,7 +1779,7 @@ void MainWindow::buildSolidTab()
                          {tr("Axis Through Two Points"), "axis-2points"}, {tr("Axis Through Edge"), "axis-edge"},
                          {tr("Axis Perpendicular to Face at Point"), "axis-point"}});
     construct->addSeparator();
-    construct->addBig(commandId("point_at_vertex", tr("Point at Vertex"), "point3d"));
+    construct->addMenu(commandId("point_at_vertex", tr("Point at Vertex"), "point3d"));
     menuOnly(construct, {{tr("Point Through Two Edges"), "point-2edges"}, {tr("Point Through Three Planes"), "point-3planes"},
                          {tr("Point at Center of Circle/Sphere/Torus"), "point-center"},
                          {tr("Point at Edge and Plane"), "point-2edges"}, {tr("Point Along Path"), "point-path"}});
@@ -1804,7 +1808,7 @@ void MainWindow::buildSolidTab()
 
     RibbonGroup* insert = m_solidTab->addGroup(tr("Insert"));
     insert->addBig(commandId("insert_derive", tr("Insert Derive"), "insert-derive"));
-    insert->addBig(commandId("insert_sketch_from_assembly", tr("Insert Sketch from Assembly"), "sketch", {}, {},
+    insert->addMenu(commandId("insert_sketch_from_assembly", tr("Insert Sketch from Assembly"), "sketch", {}, {},
                            tr("A reference sketch of an assembly this part is in, where it stands relative to the part")));
     insert->addSeparator();
     insert->addBig(commandId("decal", tr("Decal"), "decal"));
@@ -4193,6 +4197,8 @@ std::string MainWindow::askPosition(const cc::doc::Document& doc, const std::str
         box.setInformativeText(tr("Capture Position keeps them where they are now; Revert puts them back where they were."));
         QPushButton* capture = box.addButton(tr("Capture Position"), QMessageBox::AcceptRole);
         QPushButton* revert = box.addButton(tr("Revert"), QMessageBox::DestructiveRole);
+        box.setProperty("keybindScope", QStringLiteral("window/capture_position"));
+        box.setProperty("keybindTitle", tr("Capture Position"));
         capture->setObjectName("position:capture");
         revert->setObjectName("position:revert");
         box.setDefaultButton(capture);
@@ -5629,9 +5635,8 @@ void mapShownBy(cc::render::SceneObject& from, const cc::render::SceneObject& to
 
 void MainWindow::showPreview(cc::doc::RegenResultPtr p, const std::string& feature)
 {
-    // As Fusion: the feature's result in place of the bodies it changes, tinted (a new body blue,
-    // a changed one a paler blue). Picks still go to the model as it is (the dialog's references
-    // are to it): its changed bodies stay, unseen.
+    // Preview geometry uses the same appearance as the finished feature.
+    // Keep the originals for picking references while the dialog is open.
     if (!p || !p->finalState || !m_last)
         return;
     QElapsedTimer timing;
@@ -5655,7 +5660,8 @@ void MainWindow::showPreview(cc::doc::RegenResultPtr p, const std::string& featu
         base[objects[i].id] = i;
     std::set<std::string> kept;
     std::vector<cc::render::SceneObject> added;
-    for (const auto& o : sceneObjects(p)) {
+    const auto result = sceneObjects(p);
+    for (const auto& o : result) {
         auto it = base.find(o.id);
         if (it != base.end())
             kept.insert(o.id);
@@ -5668,14 +5674,13 @@ void MainWindow::showPreview(cc::doc::RegenResultPtr p, const std::string& featu
         v.pickable = false;
         v.shape = {};
         v.visible = true;
-        v.color = it == base.end() ? theme::pal().bodySelected : theme::mixed(theme::pal().bodySelected, theme::pal().modelBody, 0.5);
         if (it != base.end()) {
             if (objects[it->second].mesh == v.mesh && v.mesh && objects[it->second].transform != v.transform) {
                 // Moved, the same shape (a joint's preview): the part itself put where it'd be, tinted, picked there (what a
                 // mate takes is its faces, wherever it stands). A copy drawn there instead left it picked where it was,
                 // unseen: it took the clicks meant for what was behind it, and clicks on it where it was seen missed.
                 objects[it->second].transform = v.transform;
-                objects[it->second].color = v.color;
+                objects[it->second].color = theme::mixed(theme::pal().bodySelected, theme::pal().modelBody, 0.5);
                 objects[it->second].faceColors.clear();
                 continue;
             }
@@ -5689,9 +5694,8 @@ void MainWindow::showPreview(cc::doc::RegenResultPtr p, const std::string& featu
     for (auto& o : objects)
         if (!kept.count(o.id))
             o.opacity = std::min(o.opacity, 0.25f);
-    // A feature with a tool (extrude, revolve, hole, ...): the tool see-through over the model.
-    // Adding: the model as it is, the new material amber; removing: the result, the material
-    // that goes red.
+    // Use the worker's tool mesh for fast drags. Additions share the model's
+    // depth and lighting. Only removal volumes get the red overlay.
     auto tool = p->finalState->tools.find(feature);
     if (tool != p->finalState->tools.end() && !tool->second.shape.shape.IsNull()) {
         const std::string& op = tool->second.op;
@@ -5744,6 +5748,7 @@ void MainWindow::showPreview(cc::doc::RegenResultPtr p, const std::string& featu
                             o.id = b->id;
                             o.mesh = mesh;
                             o.shape = b->shape;
+                            o.color = s != shown.end() ? s->second.color : theme::pal().modelBody;
                             auto op = m_last->definition->bodyOpacity.find(b->id);
                             if (op != m_last->definition->bodyOpacity.end())
                                 o.opacity = float(op->second);
@@ -5758,46 +5763,19 @@ void MainWindow::showPreview(cc::doc::RegenResultPtr p, const std::string& featu
         t.id = "preview:tool";
         t.mesh = m_toolMesh.second;
         t.pickable = false;
-        t.onTop = true;   // nearest visible surface, plus a faint single-layer ghost behind the model
-        t.color = removal ? theme::withAlpha(theme::pal().previewCut, 1) : theme::withAlpha(theme::pal().previewAdd, 1);
-        t.opacity = float(removal ? theme::pal().previewCut.alphaF() : theme::pal().previewAdd.alphaF());
-        t.hiddenOpacity = removal ? 0.11f : 0.f;
+        // Keep the model colour even on a cut. A drag can switch back to
+        // Join before the worker returns a new mesh.
+        t.color = theme::pal().modelBody;
+        if (!tool->second.bodies.empty()) {
+            const auto& id = tool->second.bodies.front();
+            const auto body = std::find_if(result.begin(), result.end(), [&](const auto& o) { return o.id == id; });
+            if (body != result.end()) {
+                t.color = body->color;
+                t.opacity = body->opacity;
+            }
+        }
+        t.overlay = removal ? cc::render::SceneOverlay::Cut : cc::render::SceneOverlay::None;
         added.push_back(std::move(t));
-    } else if (const auto fd = p->definition ? p->definition->feature(feature) : nullptr;
-               fd && (fd->type == "fillet" || fd->type == "chamfer" || fd->type == "pattern" || fd->type == "mirror")) {
-        // A fillet / chamfer: the faces it makes as an extrude's tool is shown (amber,
-        // see-through, over everything), so each one it would add stands out. A pattern / mirror
-        // likewise: its copies (their faces are named after it; bodies it makes whole).
-        TopoDS_Compound faces;
-        BRep_Builder bb;
-        bb.MakeCompound(faces);
-        int n = 0;
-        const std::string prefix = feature + ":";
-        for (const auto& body : p->finalState->bodies) {
-            if (!body)
-                continue;
-            const auto topo = body->topology();
-            if (!topo)
-                continue;
-            const bool made = body->createdBy == feature;
-            for (int i = 0; i < topo->faces.Extent() && size_t(i) < topo->faceNames.size(); ++i)
-                if (made || topo->primary(i).rfind(prefix, 0) == 0) {
-                    bb.Add(faces, topo->faces(i + 1));
-                    ++n;
-                }
-        }
-        if (n > 0) {
-            auto mesh = std::make_shared<cc::kernel::MeshData>(cc::kernel::tessellateCopy(faces, {}));
-            mesh->computeBounds();
-            cc::render::SceneObject t;
-            t.id = "preview:tool";
-            t.mesh = mesh;
-            t.pickable = false;
-            t.onTop = true;
-            t.color = theme::withAlpha(theme::pal().previewAdd, 1);
-            t.opacity = 0.55f;
-            added.push_back(std::move(t));
-        }
     }
     for (auto& v : added)
         objects.push_back(std::move(v));
@@ -6016,10 +5994,7 @@ void MainWindow::startFeature(const std::string& command, const std::string& edi
         const int i = scene.indexOf("preview:tool");
         if (i < 0)
             return;
-        scene.setTransform(size_t(i), m);
-        // The operation as it is now (it may have turned to Cut mid-drag): its colour at once.
-        const QColor c = removal ? theme::pal().previewCut : theme::pal().previewAdd;
-        scene.setAppearance(size_t(i), theme::withAlpha(c, 1), float(c.alphaF()));
+        scene.stretchTool(size_t(i), m, removal);
         m_viewport->sceneChanged();
     };
     host.askText = [this](const QString& title, const QString& label, QString& text) { return askText(title, label, text); };
@@ -6385,6 +6360,16 @@ void MainWindow::updateReference()
                                           sketchstyle::kConstrainedPointSize, true, true, {}, pid});
             }
         }
+        // A sketch the user explicitly shows is usable even inside a solid. Keep its
+        // profile wash light, and give its edges the same pick priority as their drawing.
+        if (prefix == "sketch:") {
+            for (size_t i = firstLine; i < ref.lines.size(); ++i)
+                ref.lines[i].through = true;
+            for (size_t i = firstPoint; i < ref.points.size(); ++i)
+                ref.points[i].through = true;
+            for (size_t i = firstQuad; i < ref.quads.size(); ++i)
+                ref.quads[i].through = true;
+        }
         if (r->definition)
             if (const auto feature = r->definition->feature(id); feature && !feature->component.empty()) {
                 const gp_Trsf placement = cc::doc::componentPlacement(*r->definition, r->assembly.get(), feature->component);
@@ -6415,7 +6400,7 @@ void MainWindow::updateReference()
         std::vector<cc::render::OverlayPoint> rings;
         for (const cc::render::OverlayPoint& p : ref.points)
             if (p.id.rfind("sketch:", 0) == 0)
-                rings.push_back({p.p, tk.sketchHalo, p.size + tk.haloExtra, true, true});
+                rings.push_back({p.p, tk.sketchHalo, p.size + tk.haloExtra, true, true, {}, {}, 0.f, p.through});
         ref.points.insert(ref.points.begin(), rings.begin(), rings.end());
     }
     m_refBase = std::move(ref);
@@ -6447,46 +6432,111 @@ void MainWindow::updateOrigin()
         const auto [perPixel, perDepth] = cam.worldPerPixel();
         const float depth = std::max(QVector3D::dotProduct(-cam.eye(), cam.forward()), 1e-3f);
         const float unit = (perPixel + perDepth * depth) * float(m_viewport->view()->devicePixelRatio());
-        // Choosing a plane to sketch on, they're what has to be clicked: bigger then, an easy target.
-        const float plane = (m_pickingSketchPlane ? 150 : 72) * unit, axis = 100 * unit;   // logical pixels, as Fusion's
+        const float plane = (m_pickingSketchPlane ? 148.f : 96.f) * unit, axis = plane * 1.13f;
         const auto& tk = theme::tokens();
-        // The planes: squares in the positive quadrant, in the datums' amber at 10% with a 1 px edge; each fades to nothing as
-        // it turns edge on (|cos| under 0.15), so none becomes a thick sliver; drawn far to near.
-        const QVector3D eyeDir = cam.projection() == cc::render::Camera::Projection::Orthographic ? -cam.forward()
-                                                                                                    : (cam.eye()).normalized();
-        struct Square {
-            const char* key;
-            QVector3D u, v, n;
-            float depth;
+        const QColor blue = theme::originPlaneColour();
+        struct PlaneLabel {
+            QString name;
+            QVector3D corner[4];
+            QPointF projected[4];
         };
-        std::vector<Square> squares;
-        for (const auto& [key, u, v] : {std::tuple<const char*, QVector3D, QVector3D>{"origin:XY", {1, 0, 0}, {0, 1, 0}},
-                                         {"origin:XZ", {1, 0, 0}, {0, 0, 1}}, {"origin:YZ", {0, 1, 0}, {0, 0, 1}}})
-            if (shown(key))
-                squares.push_back({key, u, v, QVector3D::crossProduct(u, v),
-                                   QVector3D::dotProduct((u + v) * plane * 0.5f - cam.eye(), cam.forward())});
-        std::sort(squares.begin(), squares.end(), [](const Square& a, const Square& b) { return a.depth > b.depth; });
-        for (const Square& q : squares) {
-            const float facing = std::abs(QVector3D::dotProduct(q.n, eyeDir));
-            const float fade = std::clamp((facing - 0.15f) / 0.2f, 0.f, 1.f);
-            if (fade <= 0.f)
-                continue;
-            const QVector3D c[4] = {{0, 0, 0}, q.u * plane, (q.u + q.v) * plane, q.v * plane};
-            QColor fill = tk.datumFill, edge = theme::withAlpha(tk.datum, 0.85);
-            fill.setAlphaF(fill.alphaF() * fade);
-            edge.setAlphaF(edge.alphaF() * fade);
-            ref.quads.push_back({{c[0], c[1], c[2], c[3]}, fill, q.key, true});
+        std::vector<PlaneLabel> planes;
+        const auto* screen = m_viewport->view();
+        auto originPlane = [&](const char* key, QVector3D u, QVector3D v, const QString& name) {
+            if (!shown(key))
+                return;
+            u *= plane;
+            v *= 0.82f * plane;
+            PlaneLabel caption{name, {-u - v, u - v, u + v, -u + v}, {}};
+            const auto& c = caption.corner;
+            ref.quads.push_back({{c[0], c[1], c[2], c[3]}, theme::withAlpha(blue, 0.045), key, true});
             for (int k = 0; k < 4; ++k)
-                ref.lines.push_back({c[k], c[(k + 1) % 4], edge, 1.f, false, q.key, 0.f, true});
+                ref.lines.push_back({c[k], c[(k + 1) % 4], theme::withAlpha(blue, 0.94), 1.35f, false, key, 0.f, true});
+            for (int k = 0; k < 4; ++k)
+                if (!screen->toPixels(c[k], caption.projected[k]))
+                    return;
+            planes.push_back(caption);
+        };
+        originPlane("origin:XY", {1,0,0}, {0,-1,0}, tr("Top Plane"));
+        originPlane("origin:XZ", {1,0,0}, {0,0,1}, tr("Front Plane"));
+        originPlane("origin:YZ", {0,-1,0}, {0,0,1}, tr("Right Plane"));
+        // Typeset in the plane's own coordinates. Sample the font at twice
+        // its displayed size so that oblique strokes stay smooth.
+        QFont font(QStringLiteral("Segoe UI"));
+        font.setPixelSize(32);
+        font.setBold(true);
+        const QFontMetricsF metrics(font);
+        std::vector<QRectF> occupied;
+        for (const auto& caption : planes) {
+            const auto& c = caption.corner;
+            const auto& p = caption.projected;
+            const float width = float(metrics.horizontalAdvance(caption.name) + 2);
+            const float height = float(metrics.height() + 2);
+            const float margin = 7 * unit;
+            double best = 1e30;
+            cc::render::OverlayText label;
+            label.text = caption.name;
+            label.pixelSize = font.pixelSize();
+            label.bold = font.bold();
+            QRectF chosen;
+            for (int k = 0; k < 4; ++k) {
+                int end = (k + 1) % 4, opposite = (k + 3) % 4;
+                const auto a = p[end] - p[k], b = p[opposite] - p[k];
+                // On the reverse side exchange the two reading axes, so
+                // glyphs never appear mirrored or upside down.
+                const double area = a.x() * b.y() - a.y() * b.x();
+                if (area < 0)
+                    std::swap(end, opposite);
+                const auto edge = p[end] - p[k];
+                if (edge.x() < 0 || edge.manhattanLength() < 1)
+                    continue;
+                const auto across = c[end] - c[k], inward = c[opposite] - c[k];
+                const auto x = across.normalized(), y = inward.normalized();
+                const float scale = std::min(0.5f * unit, (across.length() - 2 * margin) / width);
+                const auto half = x * (width * scale / 2);
+                const auto down = y * (height * scale / 2);
+                const double length = QLineF(p[k], p[end]).length();
+                const double projectedHeight = std::abs(area) / length;
+                const double opacity = std::clamp((projectedHeight / (inward.length() / unit) - .055) / .12, 0., 1.);
+                for (bool right : {false, true}) {
+                    const auto centre = (right ? c[end] - half - x * margin : c[k] + half + x * margin) + down + y * margin;
+                    QPointF leftPx, rightPx;
+                    if (!screen->toPixels(centre - half, leftPx) || !screen->toPixels(centre + half, rightPx))
+                        continue;
+                    const QLineF baseline(leftPx, rightPx);
+                    const auto box = QRectF(leftPx, rightPx).normalized().adjusted(-7, -7, 7, 7);
+                    double cost = 12 * std::abs(edge.y()) / length + (right ? 1 : 0) + 20 * (1 - opacity);
+                    for (const auto& prior : occupied)
+                        if (box.intersects(prior))
+                            cost += 100;
+                    for (const auto& other : planes)
+                        if (&other != &caption)
+                            for (int j = 0; j < 4; ++j)
+                                if (baseline.intersects(QLineF(other.projected[j], other.projected[(j + 1) % 4]), nullptr) ==
+                                    QLineF::BoundedIntersection)
+                                    cost += 20;
+                    if (cost < best) {
+                        best = cost;
+                        label.at = centre;
+                        label.planeRight = x * scale;
+                        label.planeDown = y * scale;
+                        label.color = theme::withAlpha(blue, opacity);
+                        chosen = box;
+                    }
+                }
+            }
+            if (!chosen.isEmpty()) {
+                if (label.color.alpha() > 0)
+                    occupied.push_back(chosen);
+                ref.texts.push_back(std::move(label));
+            }
         }
-        // The axes: from the origin, positive only, 2 px in X red, Y green, Z blue, each on a 1 px halo of the canvas either
-        // side (it reads across bodies and the gradient); hidden behind the model like the rest of the reference geometry.
         const std::pair<const char*, QColor> axes[] = {{"origin:X", tk.axisX}, {"origin:Y", tk.axisY}, {"origin:Z", tk.axisZ}};
         for (int k = 0; k < 3; ++k)
             if (drawn(axes[k].first)) {
                 const QVector3D tip = QVector3D(k == 0, k == 1, k == 2) * axis;
-                ref.lines.push_back({{0, 0, 0}, tip, axes[k].second, 4.f, false, {}, 0.7f});
-                ref.lines.push_back({{0, 0, 0}, tip, axes[k].second, 2.f, false, axes[k].first});
+                ref.lines.push_back({{0, 0, 0}, tip, axes[k].second, 4.f, false, {}, 0.7f, true});
+                ref.lines.push_back({{0, 0, 0}, tip, axes[k].second, 2.f, false, axes[k].first, 0.f, true});
                 // Picking a plane, an axis or a point (theme.md 5.3): its name by the tip, 10 px bold in the axis' colour on
                 // a knockout of the canvas (the axes' halo), a little past the tip the way the axis runs on screen.
                 if (forCommand) {
@@ -6514,7 +6564,7 @@ void MainWindow::updateOrigin()
             ref.points.push_back({{0, 0, 0}, tk.originFill, 5.f, true, true, {}, "origin:O", 1.1f, true});
         }
     }
-    // The ground grid (Fusion's layout grid) outside sketch mode: the sketch grid's look at 60%, depth-tested under the
+    // The ground grid outside sketch mode: suppress the fine crosshatch, depth-tested under the
     // model, on the XY plane; the nav bar's Grid menu and View settings turn it off.
     {
         cc::render::ViewWindow::GridSpec g;
@@ -6522,9 +6572,9 @@ void MainWindow::updateOrigin()
         g.origin = {0, 0, 0};
         g.u = {1, 0, 0};
         g.v = {0, 1, 0};
-        g.minor = theme::tokens().gridMinor;
+        g.minor = theme::withAlpha(theme::tokens().gridMinor, 0.012);
         g.major = theme::tokens().gridMajor;
-        g.strength = 0.6f;
+        g.strength = 0.5f;
         g.overModel = false;
         m_viewport->view()->setGrid(1, g);
         if (!m_sketch)
@@ -6682,9 +6732,13 @@ void MainWindow::referenceDrag(QMouseEvent* e)
         cc::sketch::SolveOptions opt;
         opt.analyze = false;
         opt.maxIterations = 25;
+        const double du = u - m_sketchDrag->u0, dv = v - m_sketchDrag->v0;
+        const double travel = std::hypot(du - m_sketchDrag->lastDu, dv - m_sketchDrag->lastDv);
+        m_sketchDrag->lastDu = du;
+        m_sketchDrag->lastDv = dv;
         for (const auto& [pid, at] : m_sketchDrag->start)
-            opt.drag.push_back({pid, at[0] + (u - m_sketchDrag->u0), at[1] + (v - m_sketchDrag->v0)});
-        cc::sketch::solve(*m_sketchDrag->preview, opt);
+            opt.drag.push_back({pid, at[0] + du, at[1] + dv});
+        sketchdrag::advance(*m_sketchDrag->preview, std::move(opt), travel);
         updateReference();
     }
 }
@@ -6704,17 +6758,18 @@ void MainWindow::referenceRelease(QMouseEvent*)
         return;
     }
     if (m_sketchDrag && m_sketchDrag->active) {
-        // Commit where the preview put the dragged points (the solve from there is quick and gives
-        // the same answer); the preview stays until that result arrives.
-        cc::doc::Json drag = cc::doc::Json::array();
-        for (const auto& [pid, at] : m_sketchDrag->start) {
-            (void)at;
-            if (const auto* p = m_sketchDrag->preview->point(pid))
-                drag.push_back({{"point", pid}, {"to", cc::doc::Json::array({p->x, p->y})}});
+        const auto feature = m_doc->definition()->feature(m_sketchDrag->sketch);
+        auto args = feature ? sketchdrag::edit(feature->data, *m_sketchDrag->preview) : cc::doc::Json::object();
+        if (args.empty()) {
+            m_sketchDrag.reset();
+            updateReference();
+            return;
         }
+        args["feature"] = m_sketchDrag->sketch;
+        args["label"] = "Drag";
         m_sketchDrag->active = false;
         try {
-            m_doc->apply("sketch.edit", {{"feature", m_sketchDrag->sketch}, {"drag", drag}, {"label", "Drag"}});
+            m_doc->apply("sketch.edit", args);
             m_sketchDrag->waitGeneration = m_doc->generation();
         } catch (const cc::doc::OpError& err) {
             showStatus(QString::fromUtf8(err.what()), 8000);
@@ -6918,7 +6973,7 @@ void MainWindow::refreshNow(bool force)
     if (force || result != m_last)
         onResult(result);
     if (m_feature)
-        m_feature->previewNow();   // (a script's screenshot shows it)
+        m_feature->previewNow(!m_previewShown);   // (a script's screenshot shows it)
 }
 
 bool MainWindow::screenshotNow(const QString& path)

@@ -1,8 +1,13 @@
 #include "SketchEditorUtils.h"
+#include "SketchDrag.h"
 #include "cc/ui/SketchEditor.h"
 #include "cc/ui/DocumentUnits.h"
 #include "cc/ui/Canvas.h"
 #include "cc/doc/Model.h"
+#include "cc/doc/Naming.h"
+#include <TopoDS_Face.hxx>
+#include <TopExp.hxx>
+#include <TopExp_Explorer.hxx>
 #include "cc/doc/SketchTools.h"
 #include "cc/doc/Assembly.h"
 #include "cc/ui/SketchStyle.h"
@@ -183,6 +188,68 @@ bool angleIn(double a, double start, double end)
 }
 
 
+// A round end offers only quadrants that lie on its actual arc. Use the
+// same candidates for the markers and the snap so the missing half cannot win.
+template<class Visit>
+void visitQuadrants(const sk::Sketch& sketch, const sk::Curve& c, double u, double v, double reach, Visit visit)
+{
+    if (c.type != sk::CurveType::Circle && c.type != sk::CurveType::Arc)
+        return;
+    const auto* center = sketch.point(c.center);
+    if (!center)
+        return;
+    const auto arc = c.type == sk::CurveType::Arc ? std::optional{sk::arcShape(sketch, c)} : std::nullopt;
+    const double r = arc ? arc->r : c.radius;
+    if (std::abs(std::hypot(u - center->x, v - center->y) - r) > reach)
+        return;
+    for (int k = 0; k < 4; ++k) {
+        const double dx = k == 0 ? r : k == 2 ? -r : 0, dy = k == 1 ? r : k == 3 ? -r : 0;
+        if (!arc || angleIn(std::atan2(dy, dx), arc->start, arc->end))
+            visit(center->x + dx, center->y + dy, k % 2 != 0);
+    }
+}
+
+// A round edge can touch a line or another round edge only along their
+// common normal. Restrict the contact to the actual finite target near the pick.
+bool tangentContact(const sk::Sketch& sketch, const sk::Curve& target, double cx, double cy,
+                    double reach, double& x, double& y)
+{
+    double tx, ty;
+    if (target.type == sk::CurveType::Line) {
+        const auto *a = sketch.point(target.a), *b = sketch.point(target.b);
+        if (!a || !b)
+            return false;
+        const double dx = b->x - a->x, dy = b->y - a->y, length2 = dx*dx + dy*dy;
+        if (length2 < 1e-16)
+            return false;
+        const double t = ((cx - a->x)*dx + (cy - a->y)*dy) / length2;
+        if (t < 0 || t > 1)
+            return false;
+        tx = a->x + t*dx;
+        ty = a->y + t*dy;
+    } else if (target.type == sk::CurveType::Circle || target.type == sk::CurveType::Arc) {
+        const auto* c = sketch.point(target.center);
+        if (!c)
+            return false;
+        const double dx = cx - c->x, dy = cy - c->y, dist = std::hypot(dx, dy);
+        if (dist < 1e-8)
+            return false;
+        const auto arc = target.type == sk::CurveType::Arc ? std::optional{sk::arcShape(sketch, target)} : std::nullopt;
+        const double scale = std::copysign((arc ? arc->r : target.radius) / dist, (x-c->x)*dx + (y-c->y)*dy);
+        tx = c->x + scale*dx;
+        ty = c->y + scale*dy;
+        if (arc && !angleIn(std::atan2(ty-c->y, tx-c->x), arc->start, arc->end))
+            return false;
+    } else {
+        return false;
+    }
+    if (std::hypot(tx-x, ty-y) > reach || std::hypot(tx-cx, ty-cy) < 1e-8)
+        return false;
+    x = tx;
+    y = ty;
+    return true;
+}
+
 // The mark beside the cursor for a tool: a small line drawing of what it makes (white on
 // transparent, tinted when drawn; `halo`: widened strokes for the rim under it).
 QImage toolMark(SketchEditor::Tool tool, double dpr, bool halo, int lineStyle = 0)
@@ -320,6 +387,24 @@ SketchEditor::SketchEditor(std::shared_ptr<cc::doc::Document> doc, std::string f
     : QObject(parent), m_doc(std::move(doc)), m_featureId(std::move(featureId)), m_viewport(viewport)
 {
     m_viewport->view()->setInputHandler(this);
+    // Planar splitting and meshing are much slower than solving a mouse move.
+    // Draw the live curves immediately, then fill only the settled position.
+    m_dragFillTimer = new QTimer(this);
+    m_dragFillTimer->setSingleShot(true);
+    connect(m_dragFillTimer, &QTimer::timeout, this, [this] {
+        if (!m_dragging || !m_preview || !m_display.profiles || !m_result || !m_result->finalState)
+            return;
+        const auto& sketches = m_result->finalState->sketches;
+        const auto g = sketches.find(m_featureId);
+        if (g == sketches.end() || !g->second)
+            return;
+        try {
+            m_dragProfiles = cc::doc::sketchProfiles(*m_preview, g->second->frame);
+        } catch (const std::exception&) {
+            return;   // Intermediate curves can be coincident or degenerate.
+        }
+        rebuildOverlay();
+    });
     // Dimensions, glyph spacing and the grid are sized in pixels: rebuilt for each new view, in
     // the frame that shows it (so they keep their size live while zooming).
     connect(m_viewport->view(), &cc::render::ViewWindow::cameraChanged, this, [this] { rebuildOverlay(); });
@@ -415,6 +500,10 @@ void SketchEditor::setResult(cc::doc::RegenResultPtr r)
             m_data = f->data;
     if (m_preview && !m_dragging && r->generation >= m_waitGeneration)
         m_preview.reset();   // the committed drag has arrived (a drag in progress keeps its own)
+    refreshSupportGeometry();
+    m_pickGeometry.reset();
+    for (const auto& hit : m_picks)
+        stageSupport(hit);
     // Forget selected things that are gone.
     for (auto s = m_selection.begin(); s != m_selection.end();) {
         const bool exists = m_solved && (m_solved->point(*s) || m_solved->curve(*s) || textOf(*s) ||
@@ -670,6 +759,20 @@ std::string SketchEditor::referenceAt(QPointF logical) const
 SketchEditor::Hit SketchEditor::hitTest(QPointF logical, const std::set<std::string>& ignore) const
 {
     Hit h = hitGeometry(logical, ignore);
+    // Prefer sketch geometry unless it is the operand already picked.
+    // In particular, a coincident sketch curve must not mask its support.
+    const bool labelOverEdge = m_tool == Tool::Dimension && h.kind == Kind::Dimension &&
+                               !(m_editor && m_editor->isVisible());
+    const bool preferSketch = h.kind != Kind::None && !labelOverEdge &&
+                              (m_picks.empty() || h.id != m_picks.front().id);
+    // A point can land at a corner even when a sketch line runs through it.
+    const bool cornerOverCurve = h.kind == Kind::Curve && m_tool == Tool::Coincident &&
+                                 !m_picks.empty() && m_picks.front().kind == Kind::Point;
+    if ((!preferSketch || cornerOverCurve) && !(m_tool == Tool::Dimension && m_picks.size() >= 2)) {
+        const auto support = hitSupport(logical, preferSketch);
+        if (support.kind != Kind::None)
+            return support;
+    }
     // Constraint marks, where nothing else is (to select and delete; drawing tools look
     // through them).
     if (h.kind == Kind::None && m_tool == Tool::Select)
@@ -688,20 +791,20 @@ SketchEditor::Hit SketchEditor::hitGeometry(QPointF logical, const std::set<std:
     const sk::Sketch* s = shown();
     if (!s)
         return best;
-    // Dimension labels first: they sit on top. Only where they're what's wanted (selecting,
-    // dimensioning, a value being typed that takes a dimension's parameter): other tools work on
-    // the curve under a label.
+    // In Dimension mode a label can overlap the feature being measured.
+    // Keep parameter insertion and ordinary editing label-first.
     auto* w = m_viewport->view();
-    const bool labels = m_tool == Tool::Select || m_tool == Tool::Dimension || typing() ||
-                        (m_editor && m_editor->isVisible());
-    if (labels)
-    for (const auto& [index, id] : m_labelOf)
-        if (w->overlayTextRect(index).adjusted(-3, -3, 3, 3).contains(logical)) {
-            best.kind = Kind::Dimension;
-            best.id = id;
-            return best;
-        }
-
+    const bool entering = typing() || (m_editor && m_editor->isVisible());
+    Hit label;
+    if (m_tool == Tool::Select || m_tool == Tool::Dimension || entering) {
+        for (const auto& [index, id] : m_labelOf)
+            if (w->overlayTextRect(index).adjusted(-3, -3, 3, 3).contains(logical)) {
+                label = {Kind::Dimension, id};
+                if (m_tool != Tool::Dimension || entering)
+                    return label;
+                break;
+            }
+    }
     double u, v;
     if (!toSketch(logical, u, v))
         return best;
@@ -709,8 +812,15 @@ SketchEditor::Hit SketchEditor::hitGeometry(QPointF logical, const std::set<std:
     best.v = v;
     const double px = pixelSize(logical);
     double bestD = kPointPx * px;
+    const bool curvesOnly = m_tool == Tool::Parallel || m_tool == Tool::Perpendicular ||
+                            m_tool == Tool::Tangent || m_tool == Tool::Collinear || m_tool == Tool::Equal ||
+                            m_tool == Tool::EqualLength || m_tool == Tool::Curvature;
     for (const sk::Point& p : s->points) {
+        if (curvesOnly)
+            break;
         if (ignore.count(p.id) || (s->isBuiltin(p.id) && p.id != sk::kOrigin) || offCurve(*s, p.id))
+            continue;
+        if (m_tool == Tool::Concentric && p.id.starts_with("__support_") && !p.id.ends_with(".c"))
             continue;
         const double d = std::hypot(p.x - u, p.y - v);
         if (d < bestD) {
@@ -718,11 +828,15 @@ SketchEditor::Hit SketchEditor::hitGeometry(QPointF logical, const std::set<std:
             best = {Kind::Point, p.id, p.x, p.y};
         }
     }
-    if (best.kind == Kind::Point)
+    // Preserve a small point target, but let short lines and small arcs
+    // win when the cursor is directly on their stroke.
+    if (best.kind == Kind::Point && (m_tool != Tool::Dimension || bestD <= 3 * px))
         return best;
-    bestD = kCurvePx * px;
+    bestD = best.kind == Kind::Point ? bestD - 2 * px : (m_tool == Tool::Dimension ? 8 : kCurvePx) * px;
     for (const sk::Curve& c : s->curves) {
-        if (ignore.count(c.id) || s->isBuiltin(c.id))
+        if (ignore.count(c.id) || s->isBuiltin(c.id) || (c.projected && !m_display.projected) ||
+            (m_tool == Tool::Concentric && c.type != sk::CurveType::Circle && c.type != sk::CurveType::Arc) ||
+            ((m_tool == Tool::Parallel || m_tool == Tool::Collinear) && c.type != sk::CurveType::Line))
             continue;
         double d = 1e300, nu = u, nv = v;
         if (c.type != sk::CurveType::Line && c.type != sk::CurveType::Circle && c.type != sk::CurveType::Arc) {
@@ -765,6 +879,8 @@ SketchEditor::Hit SketchEditor::hitGeometry(QPointF logical, const std::set<std:
             best = {Kind::Curve, c.id, nu, nv};
         }
     }
+    if (best.kind == Kind::None && label.kind == Kind::Dimension)
+        return label;
     if (best.kind == Kind::None)
         for (const auto& t : m_texts) {
             const sk::Point* a = s->point(t.anchor);
@@ -780,7 +896,416 @@ SketchEditor::Hit SketchEditor::hitGeometry(QPointF logical, const std::set<std:
     return best;
 }
 
+static std::string supportReference(const Json& data, const Json& ref)
+{
+    const char* key = ref.contains("vertices") ? "vertices" : "edges";
+    if (data.contains("projections"))
+        for (const auto& pj : data.at("projections"))
+            if (pj.value("id", "").rfind("__support_", 0) == 0 &&
+                pj.contains(key) && pj.at(key) == ref.at(key) &&
+                pj.value("occurrence", Json()) == ref.value("occurrence", Json()))
+                return pj.at("id").get<std::string>();
+    return {};
+}
+
+void SketchEditor::refreshSupportGeometry()
+{
+    m_supportEdges.clear();
+    m_supportVertices.clear();
+    const auto state = stateBeforeSketch();
+    const Json plane = m_data.value("plane", Json());
+    if (!state || !plane.is_object() || !plane.contains("body") || !plane.contains("face"))
+        return;
+    try {
+        const auto* body = state->body(plane.at("body").get<std::string>());
+        if (!body)
+            return;
+        const auto topo = body->topology();
+        const auto resolved = cc::doc::resolveReference(*state, plane);
+        if (!topo || !resolved.ok() || resolved.topo.empty())
+            return;
+        const auto feature = m_result->definition->feature(m_featureId);
+        auto prepare = [&](const char* key, int index) {
+            Json ref = {{"body", body->id}, {key, Json::array({index})}, {"construction", true}};
+            if (plane.contains("occurrence"))
+                ref["occurrence"] = plane["occurrence"];
+            return cc::doc::prepareProjection(*state, ref, *m_result->definition,
+                feature ? feature->component : std::string(), m_result->assembly.get());
+        };
+        std::set<int> corners;
+        for (TopExp_Explorer it(topo->faces(resolved.topo.front()+1), TopAbs_EDGE); it.More(); it.Next()) {
+            const int index = topo->edges.FindIndex(it.Current()) - 1;
+            if (index < 0)
+                continue;
+            // A closed circle's seam is not a corner. Shared endpoints of
+            // open edges, including the ends of fillets, get one vertex each.
+            TopoDS_Vertex a, b;
+            TopExp::Vertices(TopoDS::Edge(it.Current()), a, b);
+            if (!a.IsNull() && !b.IsNull() && !a.IsSame(b)) {
+                corners.insert(topo->vertices.FindIndex(a) - 1);
+                corners.insert(topo->vertices.FindIndex(b) - 1);
+            }
+            const Json prepared = prepare("edges", index);
+            const Json pieces = cc::doc::previewProjection(*state, prepared, m_modelFrame);
+            if (pieces.size() != 1)
+                continue;
+            const Json& piece = pieces.front();
+            SupportEdge item;
+            item.ref = prepared;
+            item.kind = piece.at("kind").get<std::string>();
+            if (item.kind == "line" || item.kind == "arc" || item.kind == "circle") {
+                auto id = supportReference(m_data, prepared);
+                if (id.empty())
+                    id = "__support_" + std::to_string(m_data.value("nextId", 1)) + "_e" + std::to_string(index);
+                item.id = id + ".0";
+            }
+            item.path = piece.at("samples").get<std::vector<std::array<double, 2>>>();
+            if (piece.at("kind") == "circle" || piece.at("kind") == "arc") {
+                item.circular = true;
+                item.cx = piece["center"][0].get<double>();
+                item.cy = piece["center"][1].get<double>();
+                item.radius = piece["radius"].get<double>();
+            }
+            if (item.path.size() > 1)
+                m_supportEdges.push_back(std::move(item));
+        }
+        for (int index : corners) {
+            if (index < 0)
+                continue;
+            auto ref = prepare("vertices", index);
+            const Json pieces = cc::doc::previewProjection(*state, ref, m_modelFrame);
+            if (pieces.size() != 1 || pieces.front().at("kind") != "point")
+                continue;
+            const auto& p = pieces.front().at("points").front();
+            auto id = supportReference(m_data, ref);
+            if (id.empty())
+                id = "__support_" + std::to_string(m_data.value("nextId", 1)) + "_v" + std::to_string(index);
+            m_supportVertices.push_back({std::move(ref), {Kind::Point, id + ".0", p[0].get<double>(), p[1].get<double>()}});
+        }
+    } catch (const Standard_Failure&) {
+        // An unresolved support should not block editing the rest of the sketch.
+    } catch (const std::exception&) {
+    }
+}
+
+const SketchEditor::SupportVertex* SketchEditor::supportVertex(double u, double v, double reach) const
+{
+    const SupportVertex* nearest = nullptr;
+    for (const auto& vertex : m_supportVertices) {
+        const double d = std::hypot(vertex.hit.u - u, vertex.hit.v - v);
+        if (d < reach) {
+            reach = d;
+            nearest = &vertex;
+        }
+    }
+    return nearest;
+}
+
+SketchEditor::Snap SketchEditor::vertexSnap(const SupportVertex& vertex)
+{
+    Snap sn{vertex.hit.u, vertex.hit.v};
+    sn.support = vertex.ref;
+    sn.label = QStringLiteral("Vertex");
+    return sn;
+}
+
+// Screen reach and edge eligibility are shared by hover and click. Use the
+// prepared sketch-plane geometry, including occurrence placement and arc trim.
+SketchEditor::Hit SketchEditor::hitSupport(QPointF logical, bool verticesOnly) const
+{
+    Hit hit;
+    if ((m_supportEdges.empty() && m_supportVertices.empty()) || m_panel)
+        return hit;
+    switch (m_tool) {
+    case Tool::Dimension:
+    case Tool::Coincident:
+    case Tool::HorizontalVertical:
+    case Tool::Tangent:
+    case Tool::Concentric:
+    case Tool::Parallel:
+    case Tool::Perpendicular:
+    case Tool::Midpoint:
+    case Tool::Collinear:
+    case Tool::Symmetric:
+    case Tool::Equal:
+    case Tool::EqualLength: break;
+    default: return hit;
+    }
+    double u, v;
+    if (!toSketch(logical, u, v))
+        return hit;
+    const double px = pixelSize(logical);
+    if (m_tool == Tool::Coincident || m_tool == Tool::Dimension || m_tool == Tool::HorizontalVertical ||
+        (m_tool == Tool::Midpoint && (m_picks.empty() || m_picks.front().kind == Kind::Curve)) ||
+        (m_tool == Tool::Symmetric && m_picks.size() < 2)) {
+        if (const auto* vertex = supportVertex(u, v, kSnapPointPx * px))
+            return vertex->hit;
+    }
+    if (verticesOnly || m_tool == Tool::HorizontalVertical)
+        return hit;
+    double best = 8 * px;
+    const auto* s = pickGeometry();
+    const auto* first = m_picks.empty() || !s ? nullptr : s->curve(m_picks.front().id);
+    for (const auto& edge : m_supportEdges) {
+        if (edge.id.empty() || (first && first->id == edge.id))
+            continue;
+        if (m_tool == Tool::Concentric && !edge.circular)
+            continue;
+        if ((m_tool == Tool::Parallel || m_tool == Tool::Midpoint || m_tool == Tool::Collinear ||
+             (m_tool == Tool::Symmetric && m_picks.size() == 2)) && edge.kind != "line")
+            continue;
+        if (first) {
+            const bool line = first->type == sk::CurveType::Line;
+            if (m_tool == Tool::Coincident || (m_tool == Tool::Tangent && line && !edge.circular) ||
+                (m_tool == Tool::Equal && line != (edge.kind == "line")))
+                continue;
+        }
+        const auto& a = edge.path.front();
+        const auto& b = edge.path.back();
+        double x, y;
+        if (edge.circular) {
+            double angle = std::atan2(v-edge.cy, u-edge.cx);
+            if (edge.kind == "arc") {
+                const double start = std::atan2(a[1]-edge.cy, a[0]-edge.cx);
+                double end = std::atan2(b[1]-edge.cy, b[0]-edge.cx);
+                if (end <= start)
+                    end += 2*kPi;
+                if (!angleIn(angle, start, end))
+                    angle = std::hypot(u-a[0], v-a[1]) < std::hypot(u-b[0], v-b[1]) ? start : end;
+            }
+            x = edge.cx + edge.radius * std::cos(angle);
+            y = edge.cy + edge.radius * std::sin(angle);
+        } else {
+            double t;
+            distSeg(u, v, a[0], a[1], b[0], b[1], t);
+            x = a[0] + t*(b[0]-a[0]);
+            y = a[1] + t*(b[1]-a[1]);
+        }
+        const double distance = std::hypot(x-u, y-v);
+        if (distance < best) {
+            best = distance;
+            hit = {Kind::Curve, edge.id, x, y};
+        }
+    }
+    return hit;
+}
+
+// During picking, only the preview needs a fixed sketch counterpart. The
+// normal projection path constructs the exact linked curve on commit.
+void SketchEditor::stageSupport(const Hit& hit)
+{
+    const auto* s = pickGeometry();
+    if (!s || !hit.id.starts_with("__support_") || s->curve(hit.id) || s->point(hit.id))
+        return;
+    if (hit.kind == Kind::Point) {
+        if (!m_pickGeometry)
+            m_pickGeometry = std::make_unique<sk::Sketch>(*s);
+        m_pickGeometry->points.push_back({hit.id, hit.u, hit.v, true});
+        m_pickGeometry->reindex();
+        m_overKey.clear();
+        return;
+    }
+    if (hit.kind != Kind::Curve)
+        return;
+    for (const auto& edge : m_supportEdges) {
+        if (edge.id != hit.id || edge.id.empty())
+            continue;
+        if (!m_pickGeometry)
+            m_pickGeometry = std::make_unique<sk::Sketch>(*s);
+        sk::Curve curve;
+        curve.id = edge.id;
+        curve.projected = curve.construction = true;
+        auto point = [&](const char* suffix, double x, double y) {
+            const auto id = edge.id + suffix;
+            m_pickGeometry->points.push_back({id, x, y, true});
+            return id;
+        };
+        if (edge.circular) {
+            curve.type = edge.kind == "arc" ? sk::CurveType::Arc : sk::CurveType::Circle;
+            curve.center = point(".c", edge.cx, edge.cy);
+            curve.radius = edge.radius;
+            curve.fixedRadius = true;
+        }
+        if (curve.type != sk::CurveType::Circle) {
+            curve.a = point(".0", edge.path.front()[0], edge.path.front()[1]);
+            curve.b = point(".1", edge.path.back()[0], edge.path.back()[1]);
+        }
+        m_pickGeometry->curves.push_back(std::move(curve));
+        m_pickGeometry->reindex();
+        m_overKey.clear();
+        return;
+    }
+}
+
+void SketchEditor::addPickedSupports(Json& add) const
+{
+    if (!m_pickGeometry || !m_solved)
+        return;
+    std::set<std::string> used;
+    for (const char* key : {"constraints", "dimensions"})
+        if (add.contains(key))
+            for (const auto& item : add.at(key))
+                for (const auto& ref : item.value("refs", Json::array()))
+                    if (ref.is_string()) {
+                        const auto& id = ref.get_ref<const std::string&>();
+                        if (id.starts_with("__support_"))
+                            used.insert(id.substr(0, id.find('.')));
+                    }
+    auto include = [&](const std::string& entity, const Json& ref) {
+        const auto id = entity.substr(0, entity.find('.'));
+        if (used.erase(id)) {
+            auto projection = ref;
+            projection["id"] = id;
+            add["projections"].push_back(std::move(projection));
+        }
+    };
+    for (const auto& vertex : m_supportVertices)
+        if (!m_solved->point(vertex.hit.id))
+            include(vertex.hit.id, vertex.ref);
+    for (const auto& edge : m_supportEdges)
+        if (!edge.id.empty() && !m_solved->curve(edge.id))
+            include(edge.id, edge.ref);
+}
+
+const sk::Curve* SketchEditor::guideSource(const Snap& start) const
+{
+    const auto* sh = shown();
+    if (!sh)
+        return nullptr;
+    const sk::Curve* source = sh->curve(!start.mid.empty() ? start.mid : start.curve);
+    if (source && source->type == sk::CurveType::Line)
+        return source;
+    if (start.point.empty())
+        return nullptr;
+    for (auto it = sh->curves.rbegin(); it != sh->curves.rend(); ++it)
+        if (!sh->isBuiltin(it->id) && it->type == sk::CurveType::Line &&
+            (it->a == start.point || it->b == start.point))
+            return &*it;
+    return nullptr;
+}
+
 SketchEditor::Snap SketchEditor::snapAt(QPointF logical, const std::set<std::string>& ignore) const
+{
+    Snap sn = rawSnapAt(logical, ignore);
+    const bool arcSlot = m_tool == Tool::SlotArc3 || m_tool == Tool::SlotArcCenter;
+    if (!m_dragging && isSlotTool(m_tool) && m_clicks.size() == (arcSlot ? 3u : 2u) &&
+        !sn.curve.empty() && sn.curve2.empty() && sn.quadrantCenter.empty()) {
+        // A width pick near tangency should land exactly there even when
+        // the pointer is a few pixels off the normal.
+        SlotPath path, adjusted;
+        double cx, cy;
+        const auto* target = shown() ? shown()->curve(sn.curve) : nullptr;
+        Snap contact = sn;
+        if (target && m_tool != Tool::SlotOverall && slotPath(m_clicks, sn, path) && path.roundCenter(cx, cy) &&
+            tangentContact(*shown(), *target, cx, cy, kSnapPx * pixelSize(logical), contact.u, contact.v) &&
+            slotPath(m_clicks, contact, adjusted) && adjusted.contact == path.contact) {
+            contact.infer = "tangent";
+            contact.inferRef = sn.curve;
+            contact.label = QStringLiteral("T");
+            return contact;
+        }
+    }
+    if (m_tool != Tool::SlotArcCenter || m_clicks.size() != 2 || m_dragging)
+        return sn;
+    // A snapped start fixes the sweep radius. For a free start, allow
+    // a nearby endpoint to refine the radius within the snap tolerance.
+    const auto& c = m_clicks[0];
+    const double r = std::hypot(m_clicks[1].u - c.u, m_clicks[1].v - c.v);
+    const double d = std::hypot(sn.u - c.u, sn.v - c.v);
+    if (r < 1e-9 || std::abs(d - r) < 1e-7)
+        return sn;
+    const auto& start = m_clicks[1];
+    const bool freeStart = start.point.empty() && start.curve.empty() && start.mid.empty() && !start.support.is_object();
+    if (freeStart && (!sn.point.empty() || !sn.supportSuffix.empty() || sn.support.contains("vertices")) && d > 1e-9 &&
+        std::abs(d-r) < kSnapPx * pixelSize(logical))
+        return sn;
+    // A curve hit must land at an intersection with the sweep circle.
+    double u, v;
+    if (!toSketch(logical, u, v))
+        return sn;
+    const double angle = std::atan2(sn.v - c.v, sn.u - c.u);
+    Snap result{c.u + r * std::cos(angle), c.v + r * std::sin(angle)};
+    double best = kSnapOnCurvePx * pixelSize(logical);
+    auto accept = [&](double x, double y) {
+        const double dist = std::hypot(x-u, y-v);
+        if (dist >= best)
+            return;
+        best = dist;
+        result.u = x;
+        result.v = y;
+        result.curve = sn.curve.empty() ? sn.mid : sn.curve;
+        result.support = sn.support;
+        result.label = sn.support.is_object() ? QStringLiteral("Edge") : QStringLiteral("On");
+    };
+    auto segment = [&](double ax, double ay, double bx, double by) {
+        const double dx = bx-ax, dy = by-ay, len2 = dx*dx + dy*dy;
+        if (len2 < 1e-16)
+            return;
+        const double t = ((c.u-ax)*dx + (c.v-ay)*dy) / len2;
+        const double x = ax + t*dx - c.u, y = ay + t*dy - c.v;
+        const double h2 = (r*r - x*x - y*y) / len2;
+        if (h2 < -1e-12)
+            return;
+        const double h = std::sqrt(std::max(0., h2));
+        for (const double f : {t-h, t+h})
+            if (f >= 0 && f <= 1)
+                accept(ax + f*dx, ay + f*dy);
+    };
+    auto roundTarget = [&](double cx, double cy, double radius, auto onSpan) {
+        const double dx = cx - c.u, dy = cy - c.v, l = std::hypot(dx, dy);
+        if (l < 1e-9 || l > r + radius || l < std::abs(r - radius))
+            return;
+        const double a = (r*r - radius*radius + l*l) / (2*l);
+        const double h = std::sqrt(std::max(0., r*r - a*a));
+        for (const double off : {h, -h}) {
+            const double x = c.u + (dx*a - dy*off)/l, y = c.v + (dy*a + dx*off)/l;
+            if (onSpan(std::atan2(y-cy, x-cx)))
+                accept(x, y);
+        }
+    };
+    const auto* sh = shown();
+    const auto* target = sh ? sh->curve(sn.curve.empty() ? sn.mid : sn.curve) : nullptr;
+    if (target && target->type == sk::CurveType::Line) {
+        const auto *a = sh->point(target->a), *b = sh->point(target->b);
+        if (a && b)
+            segment(a->x, a->y, b->x, b->y);
+    } else if (target && (target->type == sk::CurveType::Circle || target->type == sk::CurveType::Arc)) {
+        const auto* center = sh->point(target->center);
+        if (!center)
+            return result;
+        const auto arc = target->type == sk::CurveType::Arc ? std::optional{sk::arcShape(*sh, *target)} : std::nullopt;
+        roundTarget(center->x, center->y, arc ? arc->r : target->radius, [&](double a) {
+            return !arc || angleIn(a, arc->start, arc->end);
+        });
+    } else if (sn.support.contains("edges") && sn.supportSuffix.empty()) {
+        for (const auto& edge : m_supportEdges) {
+            if (edge.ref != sn.support)
+                continue;
+            if (edge.circular) {
+                // Use the samples only to clip the span. A chord intersection
+                // would miss the true edge and shift the slot on regeneration.
+                roundTarget(edge.cx, edge.cy, edge.radius, [&](double a) {
+                    double last = std::atan2(edge.path.front()[1]-edge.cy, edge.path.front()[0]-edge.cx);
+                    for (size_t i = 1; i < edge.path.size(); ++i) {
+                        const double next = std::atan2(edge.path[i][1]-edge.cy, edge.path[i][0]-edge.cx);
+                        const double span = std::remainder(next-last, 2*kPi);
+                        if (std::abs(std::remainder(a-last-span/2, 2*kPi)) <= std::abs(span/2)+1e-10)
+                            return true;
+                        last = next;
+                    }
+                    return false;
+                });
+            } else {
+                for (size_t i = 1; i < edge.path.size(); ++i)
+                    segment(edge.path[i-1][0], edge.path[i-1][1], edge.path[i][0], edge.path[i][1]);
+            }
+            break;
+        }
+    }
+    return result;
+}
+
+SketchEditor::Snap SketchEditor::rawSnapAt(QPointF logical, const std::set<std::string>& ignore) const
 {
     // SolidCraft's pipeline (its sketch_point_at and refine_snap): the first kind that matches
     // wins, kinds aren't weighed against each other by distance.
@@ -788,7 +1313,9 @@ SketchEditor::Snap SketchEditor::snapAt(QPointF logical, const std::set<std::str
     if (!toSketch(logical, s.u, s.v))
         return s;
     const double lu = s.u, lv = s.v;   // the cursor on the plane
-    const sk::Sketch* sh = shown();
+    // A connected snap target can move during a solve. Don't chase its
+    // preview position on the next mouse event.
+    const sk::Sketch* sh = m_dragging ? m_solved.get() : shown();
     if (!sh)
         return s;
     const double px = pixelSize(logical);
@@ -812,6 +1339,11 @@ SketchEditor::Snap SketchEditor::snapAt(QPointF logical, const std::set<std::str
                 s.v = p.y;
             }
         }
+        // Compare corners with real sketch points before testing curves,
+        // alignment guides or midpoints. Keep an existing point on a tie.
+        if (!snapSuppressed() && (!midOnlyHeld() || m_dragging) && (placesPoints() || m_dragging))
+            if (const auto* vertex = supportVertex(lu, lv, best))
+                return vertexSnap(*vertex);
         if (!s.point.empty())
             return s;
     }
@@ -821,7 +1353,9 @@ SketchEditor::Snap SketchEditor::snapAt(QPointF logical, const std::set<std::str
     const bool midOnly = midOnlyHeld() && !m_dragging;
     // The tool's last point, and whether it's the line tool drawing from it.
     const Snap* prev = !m_dragging && placesPoints() && !m_clicks.empty() ? &m_clicks.back() : nullptr;
-    const bool lineTool = prev && m_tool == Tool::Line && !arcMode();
+    const bool slotAxis = (m_tool == Tool::Slot || m_tool == Tool::SlotCenter || m_tool == Tool::SlotOverall) &&
+                          m_clicks.size() == 1;
+    const bool lineTool = prev && ((m_tool == Tool::Line && !arcMode()) || slotAxis);
     auto lineEnds = [&](const sk::Curve& c, const sk::Point*& a, const sk::Point*& b) {
         a = c.type == sk::CurveType::Line ? sh->point(c.a) : nullptr;
         b = c.type == sk::CurveType::Line ? sh->point(c.b) : nullptr;
@@ -838,7 +1372,10 @@ SketchEditor::Snap SketchEditor::snapAt(QPointF logical, const std::set<std::str
             // further off (CleanCAD's, as Fusion's marker: there to find without hunting for it).
             double t;
             const bool onLine = distSeg(lu, lv, a->x, a->y, b->x, b->y, t) < tol;
-            if (d < (onLine ? 2.5 : 1.0) * reach && d < best) {
+            // An extended midpoint magnet must not steal a line's intended
+            // perpendicular landing on a neighbouring span.
+            const bool guiding = lineTool && !midOnly && guideSource(*prev);
+            if (d < (onLine && !guiding ? 2.5 : 1.0) * reach && d < best) {
                 best = d;
                 s.mid = c.id;
                 s.u = mx;
@@ -959,6 +1496,33 @@ SketchEditor::Snap SketchEditor::snapAt(QPointF logical, const std::set<std::str
         // 4. A line's midpoint.
         if (midpoint(tol))
             return s;
+        // Quadrants are point-on-circle plus alignment with the centre. Prefer
+        // actual intersections and endpoints, including on very small circles.
+        double quadrantDistance = 1.35 * tol;
+        for (const auto& c : sh->curves) {
+            if (skipCurve(c) || ignore.count(c.center))
+                continue;
+            visitQuadrants(*sh, c, lu, lv, quadrantDistance, [&](double x, double y, bool vertical) {
+                const double d = std::hypot(x-lu, y-lv);
+                if (d < quadrantDistance) {
+                    quadrantDistance = d;
+                    s.u = x;
+                    s.v = y;
+                    s.curve = c.id;
+                    s.quadrantCenter = c.center;
+                    s.quadrantVertical = vertical;
+                    s.label = QStringLiteral("Quadrant");
+                }
+            });
+        }
+        if (!s.quadrantCenter.empty() && (!lineTool || slotAxis))
+            return s;
+        const Snap quadrant = s;
+        if (!s.quadrantCenter.empty()) {
+            s = Snap{};
+            s.u = lu;
+            s.v = lv;
+        }
         // Circles and arcs, as the line tool's inferences see them.
         struct Round {
             const sk::Curve* c;
@@ -992,8 +1556,77 @@ SketchEditor::Snap SketchEditor::snapAt(QPointF logical, const std::set<std::str
             s.guide = true;
             s.g0u = au, s.g0v = av, s.g1u = bu, s.g1v = bv;
         };
+        Snap slotCue;
         if (lineTool) {
             const Snap& a = *prev;
+            // Keep a real endpoint attachment even when a direction cue is
+            // active. Intersect the cue with the finite destination segment.
+            const auto* source = guideSource(a);
+            const sk::Point *sa, *sb;
+            Snap cue;
+            double cueDistance = tol;
+            if (source && lineEnds(*source, sa, sb) && std::hypot(lu-a.u, lv-a.v) > 2*tol) {
+                const double len = std::hypot(sb->x-sa->x, sb->y-sa->y);
+                for (int i = 0; i < 2; ++i) {
+                    const double dx = (i == 0 ? sb->x-sa->x : sa->y-sb->y) / len;
+                    const double dy = (i == 0 ? sb->y-sa->y : sb->x-sa->x) / len;
+                    const double t = dx*(lu-a.u) + dy*(lv-a.v);
+                    const double d = std::hypot(a.u+dx*t-lu, a.v+dy*t-lv);
+                    if (d >= cueDistance)
+                        continue;
+                    cueDistance = d;
+                    cue.u = a.u+dx*t;
+                    cue.v = a.v+dy*t;
+                    cue.infer = i == 0 ? "parallel" : "perpendicular";
+                    cue.inferRef = source->id;
+                    cue.label = i == 0 ? QStringLiteral("//") : QStringLiteral("\u22a5");
+                    cue.guide = true;
+                    cue.g0u = a.u;
+                    cue.g0v = a.v;
+                    cue.g1u = cue.u;
+                    cue.g1v = cue.v;
+                }
+            }
+            double closest = kSnapOnCurvePx * px;
+            for (const auto& c : sh->curves) {
+                const sk::Point *p, *q;
+                if (skipCurve(c) || !lineEnds(c, p, q))
+                    continue;
+                double t;
+                const double d = distSeg(lu, lv, p->x, p->y, q->x, q->y, t);
+                if (d >= closest)
+                    continue;
+                closest = d;
+                s.curve = c.id;
+                s.u = p->x + t*(q->x-p->x);
+                s.v = p->y + t*(q->y-p->y);
+                s.label = QStringLiteral("On");
+                s.infer.clear();
+                s.inferRef.clear();
+                s.guide = false;
+                if (!cue.guide || &c == source)
+                    continue;
+                const double dx = cue.u-a.u, dy = cue.v-a.v;
+                const double den = (q->x-p->x)*dy - (q->y-p->y)*dx;
+                if (std::abs(den) < 1e-10)
+                    continue;
+                const double along = ((a.u-p->x)*dy - (a.v-p->y)*dx)/den;
+                const double x = p->x + along*(q->x-p->x), y = p->y + along*(q->y-p->y);
+                if (along >= 0 && along <= 1 && std::hypot(x-lu,y-lv) < 1.75*tol) {
+                    s.u = x;
+                    s.v = y;
+                    s.infer = cue.infer;
+                    s.inferRef = cue.inferRef;
+                    guide(a.u,a.v,x,y);
+                }
+            }
+            if (!s.curve.empty())
+                return s;
+            if (cue.guide && !slotAxis)
+                return cue;
+            // A guide must not mask a slot centre landing on a round edge
+            // or a support face. Keep it as a fallback for empty space.
+            slotCue = cue;
             // 6. Tangent ("T"): started on a circle / arc (or off an arc's end), along its tangent
             // there (within 3 degrees, CleanCAD's); else drawn towards one, its tangent point from
             // the start, near the cursor.
@@ -1035,7 +1668,7 @@ SketchEditor::Snap SketchEditor::snapAt(QPointF logical, const std::set<std::str
                         const double ang = base + sg * alpha;
                         const double x = r.cx + r.r * std::cos(ang), y = r.cy + r.r * std::sin(ang);
                         const double dc = std::hypot(x - lu, y - lv);
-                        if (dc < best && onSpan(r, ang)) {
+                        if (dc < best && dc < quadrantDistance && onSpan(r, ang)) {
                             best = dc;
                             t = Snap{};
                             t.u = x;
@@ -1053,6 +1686,8 @@ SketchEditor::Snap SketchEditor::snapAt(QPointF logical, const std::set<std::str
                     return s;
                 }
             }
+            if (!quadrant.quadrantCenter.empty())
+                return quadrant;
             // 7. Through a circle's / arc's centre ("Ctr"): on the centre, on the far rim, or on
             // the radial line past the centre (a chord that misses it, or stops short, is left alone).
             {
@@ -1157,6 +1792,48 @@ SketchEditor::Snap SketchEditor::snapAt(QPointF logical, const std::set<std::str
             if (!s.curve.empty())
                 return s;
         }
+        // Project only the supporting face edge used by the finished gesture.
+        // No body curves are copied into the user's profile.
+        if ((placesPoints() || m_dragging) && !m_supportEdges.empty()) {
+            double best = kSnapOnCurvePx * px;
+            int rank = 2;
+            for (const auto& edge : m_supportEdges) {
+                auto consider = [&](double x, double y, int priority, const char* suffix, const char* label) {
+                    const double d = std::hypot(x-lu, y-lv);
+                    if (d > kSnapOnCurvePx * px || priority > rank || (priority == rank && d >= best))
+                        return;
+                    rank = priority;
+                    best = d;
+                    s.u = x;
+                    s.v = y;
+                    s.support = edge.ref;
+                    s.supportSuffix = suffix;
+                    s.label = QString::fromLatin1(label);
+                };
+                const auto& a = edge.path.front();
+                const auto& b = edge.path.back();
+                if (edge.circular)
+                    consider(edge.cx, edge.cy, 0, ".c", "Center");
+                if (edge.path.size() == 2)
+                    consider((a[0]+b[0])/2, (a[1]+b[1])/2, 1, "", "Mid");
+                for (size_t k = 1; k < edge.path.size(); ++k) {
+                    const auto &p = edge.path[k-1], &q = edge.path[k];
+                    double t;
+                    distSeg(lu, lv, p[0], p[1], q[0], q[1], t);
+                    double x = p[0]+t*(q[0]-p[0]), y = p[1]+t*(q[1]-p[1]);
+                    if (edge.circular) {
+                        const double angle = std::atan2(y-edge.cy, x-edge.cx);
+                        x = edge.cx + edge.radius * std::cos(angle);
+                        y = edge.cy + edge.radius * std::sin(angle);
+                    }
+                    consider(x, y, 2, "", "Edge");
+                }
+            }
+            if (!s.support.is_null())
+                return s;
+        }
+        if (slotCue.guide)
+            return slotCue;
         // The free coordinate still follows the grid.
         const bool gridOn = m_display.grid && m_display.snap && gridStep() > 0;
         const auto go = gridOrigin();
@@ -1169,7 +1846,7 @@ SketchEditor::Snap SketchEditor::snapAt(QPointF logical, const std::set<std::str
         if (prev && m_tool != Tool::Rectangle && m_tool != Tool::CenterRectangle) {
             const double dx = std::abs(lu - prev->u), dy = std::abs(lv - prev->v);
             const double slope = std::tan(2.5 * kPi / 180);
-            const bool line = m_tool == Tool::Line || m_tool == Tool::MidpointLine;
+            const bool line = m_tool == Tool::Line || m_tool == Tool::MidpointLine || slotAxis;
             if ((dy < tol && dx > tol) || (line && dx > tol && dy < dx * slope)) {
                 s.u = onGrid(lu, 0);
                 s.v = prev->v;
@@ -1440,6 +2117,8 @@ double SketchEditor::gridStep() const
 
 bool SketchEditor::placesPoints() const
 {
+    if (m_paste)
+        return true;
     switch (m_tool) {
     case Tool::Line: case Tool::MidpointLine: case Tool::Rectangle: case Tool::CenterRectangle: case Tool::Circle:
     case Tool::Arc3: case Tool::Point: case Tool::Slot: case Tool::Polygon: case Tool::TangentArc: case Tool::Ellipse:
@@ -1518,17 +2197,42 @@ void SketchEditor::dimensionAnchor(const sk::Sketch& s, const sk::Dimension& d, 
         if (dd.value("id", "") != d.id)
             continue;
         DimFrame f, f0;
-        if (dd.contains("off") && dd["off"].is_array() && dd["off"].size() == 2 && dimensionFrame(s, d, f)) {
+        const bool relative = dd.contains("off") && dd["off"].is_array() && dd["off"].size() == 2;
+        const bool absolute = dd.contains("at") && dd["at"].is_array() && dd["at"].size() == 2;
+        if (d.doubled && m_solved && &s == m_preview.get() && (relative || absolute)) {
+            // A diameter label follows its axis. Stretching the measured
+            // edge along that axis must not drag the label with its midpoint.
+            for (const auto& ref : d.refs) {
+                const auto* line = s.curve(ref);
+                if (!line || !line->centerline)
+                    continue;
+                sk::Dimension axis;
+                axis.refs = {ref};
+                DimFrame oldAxis, newAxis;
+                if (!dimensionFrame(*m_solved, axis, oldAxis) || !dimensionFrame(s, axis, newAxis) ||
+                    !dimensionFrame(*m_solved, d, f0))
+                    break;
+                if (relative) {
+                    f0.place(dd["off"], u, v);
+                } else {
+                    u = dd["at"][0].get<double>();
+                    v = dd["at"][1].get<double>();
+                }
+                newAxis.place(oldAxis.offset(u, v), u, v);
+                return;
+            }
+        }
+        if (relative && dimensionFrame(s, d, f)) {
             // Relative to what it measures: it moves (and turns) with the geometry.
             f.place(dd["off"], u, v);
             return;
         }
-        if (dd.contains("at") && dd["at"].is_array() && dd["at"].size() == 2) {
+        if (absolute) {
             u = dd["at"][0].get<double>();
             v = dd["at"][1].get<double>();
             // An older, absolute place: while dragging, it follows the geometry too (the drag
             // stores it relative).
-            if (m_dragging && m_solved && &s != m_solved.get() && dimensionFrame(*m_solved, d, f0) &&
+            if (m_solved && &s == m_preview.get() && dimensionFrame(*m_solved, d, f0) &&
                 dimensionFrame(s, d, f))
                 f.place(f0.offset(u, v), u, v);
             return;
@@ -1579,6 +2283,13 @@ void SketchEditor::dimensionAnchor(const sk::Sketch& s, const sk::Dimension& d, 
             const sk::Curve* a = s.curve(d.refs.at(0));
             const sk::Curve* b = s.curve(d.refs.at(1));
             const auto a0 = P(a->a), a1 = P(a->b), b0 = P(b->a), b1 = P(b->b);
+            if (d.flip == -1 && b->id == sk::kAxisX && !d.vertex.empty() && s.point(d.vertex)) {
+                const auto vertex = P(d.vertex);
+                const double angle = std::atan2(a1.second - a0.second, a1.first - a0.first);
+                u = vertex.first + 4 * off * std::cos(angle / 2);
+                v = vertex.second + 4 * off * std::sin(angle / 2);
+                return;
+            }
             u = (a0.first + a1.first + b0.first + b1.first) / 4;
             v = (a0.second + a1.second + b0.second + b1.second) / 4;
             return;
@@ -1665,6 +2376,12 @@ Json SketchEditor::inspect() const
     j["label_shown"] = m_labelShown.toStdString();
     j["suppressed"] = snapSuppressed();
     j["mid_only"] = midOnlyHeld();
+    j["support_edges"] = m_supportEdges.size();
+    j["support_vertices"] = m_supportVertices.size();
+    j["hover_id"] = m_hover.id;
+    j["picked_ids"] = Json::array();
+    for (const auto& h : m_picks)
+        j["picked_ids"].push_back(h.id);
     j["tracking"] = m_track;
     j["guides"] = m_guidesShown;
     j["glyphs_shown"] = m_glyphsShown;   // the constraint glyphs by the cursor (Fusion's snap feedback)
@@ -1674,14 +2391,27 @@ Json SketchEditor::inspect() const
     j["conflicts"] = std::vector<std::string>(m_conflicts.begin(), m_conflicts.end());
     j["arc_mode"] = arcMode();
     // The tool machine: a drawing tool on (not Select), its clicks so far, the value boxes.
-    j["tool_on"] = m_tool != Tool::Select;
+    j["tool_on"] = m_tool != Tool::Select || m_paste.has_value();
+    j["selection"] = m_selection;
+    if (m_paste)
+        j["paste"] = {{"strokes", m_paste->strokes.size()}, {"points", m_paste->points.size()},
+                      {"origin", {m_paste->u, m_paste->v}}};
     j["clicks"] = m_clicks.size();
     j["typing"] = typing();
     j["typed"] = {m_typed[0].toStdString(), m_typed[1].toStdString()};
     j["typed_field"] = m_typedField;
     j["typed_errors"] = {m_typedError[0].toStdString(), m_typedError[1].toStdString()};
     // The Dimension tool: what a click now would place ({"type", "orient", "refs"}), or null.
-    j["drag_steps"] = m_dragSteps;   // the last drag frame's steps (SolidCraft's hold and step)
+    j["drag_steps"] = m_dragSteps;
+    j["group_drag"] = m_dragging && m_dragGroup;
+    if (m_dragging && m_preview) {
+        for (const auto& p : m_preview->points)
+            if (!m_preview->isBuiltin(p.id))
+                j["drag_points"][p.id] = {p.x, p.y};
+        for (const auto& c : m_preview->curves)
+            if (c.type == sk::CurveType::Circle)
+                j["drag_radii"][c.id] = c.radius;
+    }
     // The sketch's plane in the world: its origin, +X, +Y and normal.
     {
         const gp_Pnt o = m_frame.Location();
@@ -1708,14 +2438,23 @@ Json SketchEditor::inspect() const
                 j["magic_angle"] = {{"point", m_magicPoint}, {"arrows", tips}, {"dir", m_magicDir},
                                     {"hover", m_haveCursor ? magicArrowAt(m_cursor) : -1}};
             }
+    if (m_filletPreview)
+        j["fillet_preview"] = {{"point", m_filletPreview->point}, {"radius", m_filletPreview->radius},
+                               {"similar", m_filletPreview->similar}, {"selected", m_filletPreview->on}};
     j["dimension_preview"] = nullptr;
     if (m_tool == Tool::Dimension && !m_picks.empty() && m_haveCursor) {
         double u, v;
         Json dim;
         sk::Dimension probe;
-        if (toSketch(m_cursor, u, v) && buildDimension(u, v, dim, probe))
+        if (toSketch(m_cursor, u, v) && buildDimension(u, v, dim, probe)) {
             j["dimension_preview"] = {{"type", dim.value("type", "")}, {"orient", dim.value("orient", "aligned")},
                                       {"refs", dim.value("refs", Json::array())}};
+            if (probe.edge) {
+                j["dimension_preview"]["edge"] = probe.edge == 1 ? "center" :
+                    probe.side == sk::Dimension::OutsideSpan ? "outer" : "inner";
+                j["dimension_preview"]["value"] = sk::measure(*pickGeometry(), probe);
+            }
+        }
     }
     // The Project tool: its picks, and the curves its preview shows (each as points along it).
     j["project_picks"] = m_projPicks;
@@ -1742,11 +2481,14 @@ Json SketchEditor::inspect() const
 
 void SketchEditor::rebuildOverlay()
 {
+    if (m_picks.empty() && !m_pendingDim)
+        m_pickGeometry.reset();
     if (const QString q = quickMeasure(); q != m_quickMeasure) {
         m_quickMeasure = q;
         emit quickMeasureChanged(q);
     }
     cc::render::Overlay o;
+    o.editingSketch = true;
     m_labelOf.clear();
     m_glyphOf.clear();
     m_labelShown.clear();
@@ -1823,7 +2565,7 @@ void SketchEditor::rebuildOverlay()
     if (m_result && m_result->finalState && m_display.profiles) {
         auto g = m_result->finalState->sketches.find(m_featureId);
         if (g != m_result->finalState->sketches.end() && g->second && (!m_preview || m_dragging))
-            for (const auto& prof : m_dragging && !m_dragProfilesSlow ? m_dragProfiles : g->second->profiles) {
+            for (const auto& prof : m_dragging ? m_dragProfiles : g->second->profiles) {
                 if (!prof.text.empty())
                     continue;
                 for (const auto& t : style::profileTriangles(prof.face))
@@ -1984,6 +2726,19 @@ void SketchEditor::rebuildOverlay()
             polyArc(a.cx, a.cy, a.r, a.start, a.end, cc2, w, c.construction);
         }
     }
+    // Draw the complete support edge in the sketch overlay, including
+    // when Show Projected is off. Hovering and cancelling leave no geometry.
+    for (const auto& edge : m_supportEdges) {
+        if (edge.id.empty() || (edge.id != m_hover.id && !picked.count(edge.id)))
+            continue;
+        const bool selected = picked.count(edge.id);
+        const QColor color = selected ? kSelected() : kHover();
+        const float width = selected ? theme::tokens().selectedWidth : theme::tokens().hoverWidth;
+        for (size_t i = 1; i < edge.path.size(); ++i) {
+            const auto &a = edge.path[i-1], &b = edge.path[i];
+            line(a[0], a[1], b[0], b[1], color, width, false);
+        }
+    }
     // A halo under every curve (light on the light theme, dark on the dark), so a line reads on a face of any colour, a grey
     // body's or the grid's, not only on the canvas; under a selected one, its glow too (theme.md 4.4: the selection told
     // from the free blue by hue, width and glow).
@@ -2005,6 +2760,14 @@ void SketchEditor::rebuildOverlay()
             }
         rims.insert(rims.end(), glows.begin(), glows.end());
         o.lines.insert(o.lines.begin() + long(curvesFrom), rims.begin(), rims.end());
+    }
+    for (const auto& vertex : m_supportVertices) {
+        const auto& h = vertex.hit;
+        const bool selected = picked.count(h.id);
+        if (!selected && h.id != m_hover.id)
+            continue;
+        o.points.push_back({toWorld(h.u, h.v), style::halo(), 14.f, false});
+        o.points.push_back({toWorld(h.u, h.v), selected ? kSelected() : kHover(), 11.f, false});
     }
     // Points (not the hidden helpers of legacy curves)
     std::set<std::string> centres;
@@ -2228,9 +2991,13 @@ void SketchEditor::rebuildOverlay()
                     if (s->point(r))
                         ++coincidentsAt[r];
         std::map<std::string, int> coincidentDrawn;
+        std::set<std::vector<std::string>> shownRelations;
         for (const sk::Constraint& k : s->constraints) {
             if (!m_display.constraints)
                 break;
+            const auto identity = sk::relationKey(k.type, k.refs, k.half);
+            if (!identity.empty() && !shownRelations.insert(identity).second)
+                continue;   // older documents can already contain duplicate marks
             const char* g = glyphFor(k.type);
             const QImage icon = style::glyph(k.type, dpr);
             if (!g || icon.isNull() || k.refs.empty())
@@ -2364,6 +3131,8 @@ void SketchEditor::rebuildOverlay()
         }
     }
 
+    const size_t dimensionLines = o.lines.size();
+    s = pickGeometry();
     // Dimensions (theme.md 7, Fusion's and SolidWorks'): thin neutral lines, filled arrows, extension lines a little off the
     // geometry and a little past the dimension line; the value always level on screen, centred on its line, on a knockout of
     // the canvas that breaks the line under it (and keeps it off curves, the grid and other lines).
@@ -2604,7 +3373,7 @@ void SketchEditor::rebuildOverlay()
                         const double t = ((c.first - a.first) * lx + (c.second - a.second) * ly) / (ll * ll);
                         q = {a.first + t * lx, a.second + t * ly};
                         const double dx = q.first - c.first, dy = q.second - c.second, dl = std::hypot(dx, dy);
-                        const double r = rad(other);
+                        const double r = d.side == sk::Dimension::OutsideSpan ? -rad(other) : rad(other);
                         p = dl > 1e-12 ? std::pair<double, double>{c.first + dx / dl * r, c.second + dy / dl * r} : c;
                         lineAt[1] = ln;
                     } else {
@@ -2612,8 +3381,15 @@ void SketchEditor::rebuildOverlay()
                         double dx = c1.first - c0.first, dy = c1.second - c0.second;
                         // One circle in the other (concentric: no way from centre to centre): across
                         // the gap between their rims, on the side the value is.
-                        const bool nested = d.edge == 2 && (d.side == -2 || std::hypot(dx, dy) < 1e-9);
-                        if (nested && std::hypot(dx, dy) < 1e-9)
+                        const bool outside = d.edge == 2 && d.side == sk::Dimension::OutsideSpan;
+                        const double radius0 = rad(d.refs[0]), radius1 = rad(d.refs[1]);
+                        const double separation = std::hypot(dx, dy);
+                        const bool nested = d.edge == 2 && !outside && (d.side == -2 ||
+                            (!d.side && d.orient == sk::Orientation::Aligned && roundOf(d.refs[0]) &&
+                             roundOf(d.refs[1]) && separation <= std::abs(radius0 - radius1)));
+                        if (nested && radius1 > radius0)
+                            dx = -dx, dy = -dy;
+                        if ((nested || outside) && separation < 1e-9)
                             dx = u - c0.first, dy = v - c0.second;
                         if (d.orient == sk::Orientation::Horizontal)
                             dx = dx >= 0 ? 1 : -1, dy = 0;
@@ -2621,7 +3397,8 @@ void SketchEditor::rebuildOverlay()
                             dx = 0, dy = dy >= 0 ? 1 : -1;
                         const double dl = std::max(std::hypot(dx, dy), 1e-12);
                         dx /= dl, dy /= dl;
-                        const double r0 = rad(d.refs[0]), r1 = rad(d.refs[1]);
+                        const double sign = outside ? -1.0 : 1.0;
+                        const double r0 = sign * radius0, r1 = sign * radius1;
                         p = {c0.first + dx * r0, c0.second + dy * r0};
                         q = nested ? std::pair<double, double>{c1.first + dx * r1, c1.second + dy * r1}
                                    : std::pair<double, double>{c1.first - dx * r1, c1.second - dy * r1};
@@ -2821,18 +3598,11 @@ void SketchEditor::rebuildOverlay()
         o.texts.push_back(t);
     }
 
-    // The selection box
-    if (m_boxing && m_haveCursor) {
-        double u0, v0, u1, v1;
-        if (toSketch(m_pressAt, u0, v0) && toSketch(m_cursor, u1, v1)) {
-            const bool crossing = m_cursor.x() < m_pressAt.x();
-            const QColor c = crossing ? theme::tokens().crossingBox : theme::tokens().windowBox;
-            line(u0, v0, u1, v0, c, 1.2f, crossing);
-            line(u1, v0, u1, v1, c, 1.2f, crossing);
-            line(u1, v1, u0, v1, c, 1.2f, crossing);
-            line(u0, v1, u0, v0, c, 1.2f, crossing);
-        }
-    }
+    s = shown();
+    // Draw dimension strokes and extension lines before the curve halos
+    // and geometry. Text, handles and cursor feedback keep their layers.
+    if (o.lines.size() > dimensionLines)
+        std::rotate(o.lines.begin() + curvesFrom, o.lines.begin() + dimensionLines, o.lines.end());
     // Snap feedback, Fusion's: a small marker on what the point lands on (a square on a point or a
     // crossing, a triangle on a midpoint, a ring on a curve), inference lines dotted and thin, and by
     // the cursor the glyph of each constraint the click will make, the same marks the sketch shows
@@ -2851,7 +3621,7 @@ void SketchEditor::rebuildOverlay()
     };
     auto snapMarker = [&](const Snap& sn) {
         const QColor ink = kInfer();
-        if (!sn.point.empty() || !sn.curve2.empty()) {
+        if (!sn.point.empty() || !sn.curve2.empty() || sn.support.is_object()) {
             o.points.push_back({toWorld(sn.u, sn.v), ink, 11.f, false});   // a square round it (Fusion's)
         } else if (!sn.mid.empty()) {
             // A small triangle (the midpoint constraint's mark), filled pale and outlined over the line.
@@ -2869,9 +3639,9 @@ void SketchEditor::rebuildOverlay()
     auto snapGlyphs = [&](const Snap& sn) {
         using T = sk::ConstraintType;
         std::vector<T> g;
-        if (!sn.mid.empty())
+        if (!sn.mid.empty() || (sn.support.is_object() && sn.label == QStringLiteral("Mid")))
             g.push_back(T::Midpoint);
-        else if (!sn.point.empty() || !sn.curve.empty() || sn.infer == "center")
+        else if (!sn.point.empty() || !sn.curve.empty() || sn.support.is_object() || sn.infer == "center")
             g.push_back(T::Coincident);
         if (sn.infer == "tangent")
             g.push_back(T::Tangent);
@@ -2958,6 +3728,21 @@ void SketchEditor::rebuildOverlay()
                 for (int i = 1; i < poly.size(); ++i)
                     o.lines.push_back({place(poly[i - 1]), place(poly[i]), kPreview(), 1.2f, false});
         }
+    }
+    if (m_paste && m_hoverSnap) {
+        const double dx = m_hoverSnap->u - m_paste->u, dy = m_hoverSnap->v - m_paste->v;
+        for (const auto& stroke : m_paste->strokes) {
+            for (size_t i = 1; i < stroke.path.size(); ++i) {
+                const auto& a = stroke.path[i - 1];
+                const auto& b = stroke.path[i];
+                if (stroke.centerline)
+                    dashDot(a[0]+dx, a[1]+dy, b[0]+dx, b[1]+dy, kSelected(), 1.8f);
+                else
+                    line(a[0]+dx, a[1]+dy, b[0]+dx, b[1]+dy, kSelected(), 1.8f, stroke.construction);
+            }
+        }
+        for (const auto& p : m_paste->points)
+            o.points.push_back({toWorld(p[0]+dx, p[1]+dy), kSelected(), 6.f, true, true});
     }
     // Move/Copy, Sketch Scale: the selection where it would go.
     if (m_panel && isMoveTool(m_tool) && !m_cmdItems.empty()) {
@@ -3224,11 +4009,38 @@ void SketchEditor::rebuildOverlay()
         }
     }
     // The tool in progress
-    if (m_haveCursor && m_tool != Tool::Select) {
+    if (m_haveCursor && (m_tool != Tool::Select || m_paste)) {
         const Snap cur = m_hoverSnap.value_or(Snap{});
         // Where the click lands (Fusion's): a marker on it, inference lines dotted, and the glyphs
         // of the constraints the click makes by the cursor.
         if (m_hoverSnap && placesPoints()) {
+            if (!snapSuppressed() && !midOnlyHeld()) {
+                for (const auto& c : s->curves) {
+                    if (s->isBuiltin(c.id))
+                        continue;
+                    visitQuadrants(*s, c, cur.u, cur.v, 22*cpx, [&](double x, double y, bool) {
+                        o.points.push_back({toWorld(x,y),style::pointFill(),7.f,true,true,kGuide()});
+                    });
+                }
+                if ((m_tool == Tool::Line || m_tool == Tool::Slot || m_tool == Tool::SlotCenter ||
+                     m_tool == Tool::SlotOverall) && m_clicks.size() == 1 && !arcMode()) {
+                    const Snap& a = m_clicks.front();
+                    if (const auto* source = guideSource(a)) {
+                        const auto *p = s->point(source->a), *q = s->point(source->b);
+                        if (p && q) {
+                            const double angle = std::atan2(q->y-p->y,q->x-p->x);
+                            const double reach = std::max(105*cpx, std::hypot(cur.u-a.u,cur.v-a.v)+40*cpx);
+                            const double x = reach*std::cos(angle), y = reach*std::sin(angle);
+                            const double along = std::max({reach, std::hypot(p->x-a.u,p->y-a.v)+48*cpx,
+                                                          std::hypot(q->x-a.u,q->y-a.v)+48*cpx});
+                            const double u = along*std::cos(angle), v = along*std::sin(angle);
+                            line(a.u-u,a.v-v,a.u+u,a.v+v,kGuide(),1.25f,true);
+                            line(a.u+y,a.v-x,a.u-y,a.v+x,kGuide(),1.25f,true);
+                            m_guidesShown += 2;
+                        }
+                    }
+                }
+            }
             snapMarker(cur);
             // In line with a point: dotted from it (no constraint).
             for (const std::string* id : {&cur.alignX, &cur.alignY})
@@ -3507,6 +4319,7 @@ void SketchEditor::rebuildOverlay()
                     valueBox(cx, cy, QPointF(0, 0), 1, QString::number(n));   // the sides (Tab)
                 break;
             }
+            case Tool::Slot:
             case Tool::SlotOverall:
             case Tool::SlotCenter:
             case Tool::SlotArc3:
@@ -3529,12 +4342,13 @@ void SketchEditor::rebuildOverlay()
                         polyArc(sp.cx, sp.cy, sp.r + h, lo, hi, kPreview(), 1.6f, false);
                         if (sp.r > h)
                             polyArc(sp.cx, sp.cy, sp.r - h, lo, hi, kPreview(), 1.6f, false);
-                        for (double a : {sp.a0, sp.a0 + sp.sweep})
-                            polyArc(sp.cx + sp.r * std::cos(a), sp.cy + sp.r * std::sin(a), h, 0, 2 * kPi, kPreview(), 1.f,
-                                    true);
+                        polyArc(sp.cx + sp.r*std::cos(lo), sp.cy + sp.r*std::sin(lo), h, lo + kPi, lo + 2*kPi, kPreview(), 1.6f, false);
+                        polyArc(sp.cx + sp.r*std::cos(hi), sp.cy + sp.r*std::sin(hi), h, hi, hi + kPi, kPreview(), 1.6f, false);
                     }
                 } else {
                     line(sp.ax, sp.ay, sp.bx, sp.by, kPreview(), 1.f, true);
+                    if (m_tool == Tool::Slot && m_clicks.size() == 1)
+                        valueBox((sp.ax+sp.bx)/2, (sp.ay+sp.by)/2, QPointF(0, -14), 0, num(std::hypot(sp.bx-sp.ax, sp.by-sp.ay)));
                     if (sp.width > 0) {
                         const double l = std::max(std::hypot(sp.bx - sp.ax, sp.by - sp.ay), 1e-12), h = sp.width / 2;
                         const double nx = -(sp.by - sp.ay) / l * h, ny = (sp.bx - sp.ax) / l * h;
@@ -3543,30 +4357,15 @@ void SketchEditor::rebuildOverlay()
                         line(sp.ax - nx, sp.ay - ny, sp.bx - nx, sp.by - ny, kPreview(), 1.6f, false);
                         polyArc(sp.bx, sp.by, h, a - kPi / 2, a + kPi / 2, kPreview(), 1.6f, false);
                         polyArc(sp.ax, sp.ay, h, a + kPi / 2, a + 3 * kPi / 2, kPreview(), 1.6f, false);
+                        if (m_tool == Tool::Slot) {
+                            const double mx = (sp.ax+sp.bx)/2, my = (sp.ay+sp.by)/2;
+                            line(mx-nx, my-ny, mx+nx, my+ny, kDimLine(), 1.f, false);
+                            valueBox(mx, my, QPointF(0, 0), 0, num(sp.width));
+                        }
                     }
                 }
                 break;
             }
-            case Tool::Slot:
-                if (m_clicks.size() == 1) {
-                    line(u0, v0, u1, v1, kPreview(), 1.f, true);
-                    valueBox((u0 + u1) / 2, (v0 + v1) / 2, QPointF(0, -14), 0, num(std::hypot(u1 - u0, v1 - v0)));
-                } else {
-                    const auto [bx, by] = at(m_clicks[1]);
-                    const double l = std::max(std::hypot(bx - u0, by - v0), 1e-12);
-                    const double dx = (bx - u0) / l, dy = (by - v0) / l;
-                    const double r = std::abs(dx * (v1 - v0) - dy * (u1 - u0));
-                    const double nx = -dy * r, ny = dx * r, a = std::atan2(dy, dx);
-                    line(u0 + nx, v0 + ny, bx + nx, by + ny, kPreview(), 1.6f, false);
-                    line(u0 - nx, v0 - ny, bx - nx, by - ny, kPreview(), 1.6f, false);
-                    polyArc(bx, by, r, a - kPi / 2, a + kPi / 2, kPreview(), 1.6f, false);
-                    polyArc(u0, v0, r, a + kPi / 2, a + 3 * kPi / 2, kPreview(), 1.6f, false);
-                    // The width across it, at the middle.
-                    const double mx = (u0 + bx) / 2, my = (v0 + by) / 2;
-                    line(mx - nx, my - ny, mx + nx, my + ny, kDimLine(), 1.f, false);
-                    valueBox(mx, my, QPointF(0, 0), 0, num(2 * r));
-                }
-                break;
             case Tool::Ellipse:
                 if (m_clicks.size() == 1) {
                     line(u0, v0, u1, v1, kPreview(), 1.f, true);
@@ -3812,7 +4611,7 @@ void SketchEditor::rebuildOverlay()
     }
     // The cursor, as Fusion's: a yellow cross where a point would land (snapped), and the
     // tool's mark at its lower right.
-    if (m_haveCursor && m_tool != Tool::Select && !m_dragging && m_dimDrag.empty()) {
+    if (m_haveCursor && (m_tool != Tool::Select || m_paste) && !m_dragging && m_dimDrag.empty()) {
         const Snap cur = m_hoverSnap.value_or(Snap{});
         const double cp = pixelSize(m_cursor);
         if (placesPoints() && cp > 0 && m_hoverSnap) {
@@ -3824,7 +4623,7 @@ void SketchEditor::rebuildOverlay()
         double mu, mv;
         const double dpr = m_viewport->view()->devicePixelRatio();
         const int lineStyle = m_centerlineMode && (m_tool == Tool::Line || m_tool == Tool::MidpointLine) ? 2 : m_constructionMode && drawsCurves() ? 1 : 0;
-        const Tool markTool = arcMode() ? Tool::TangentArc : m_tool;
+        const Tool markTool = m_paste ? Tool::Copy : arcMode() ? Tool::TangentArc : m_tool;
         const QImage mark = toolMark(markTool, dpr, false, lineStyle);
         if (!mark.isNull() && toSketch(m_cursor, mu, mv)) {
             cc::render::OverlayText t;
@@ -3847,6 +4646,8 @@ void SketchEditor::rebuildOverlay()
 bool SketchEditor::apply(const Json& argsIn, const QString& label, Json* out)
 {
     Json args = argsIn;
+    if (args.contains("add"))
+        addPickedSupports(args["add"]);
     args["feature"] = m_featureId;
     args["label"] = label.toStdString();
     // Construction on (X while drawing): what is drawn is construction.
@@ -3921,13 +4722,40 @@ std::string SketchEditor::pointRef(const Snap& s, Json& add, int& tmp, Json& con
         return s.point;
     const std::string id = "$p" + std::to_string(++tmp);
     add["points"][id] = Json::array({s.u, s.v});
+    constrainSnap(s, id, add, tmp, constraints);
+    return id;
+}
+
+// Also used for points created inside a slot maker and for existing drag handles.
+void SketchEditor::constrainSnap(const Snap& s, const std::string& id, Json& add, int& tmp, Json& constraints)
+{
+    if (!s.point.empty()) {
+        if (s.point != id)
+            constraints.push_back({{"type", "coincident"}, {"refs", Json::array({id, s.point})}, {"infer", true}});
+        return;
+    }
+    if (s.support.is_object()) {
+        std::string ref = supportReference(m_data, s.support);
+        if (ref.empty())
+            ref = supportReference(add, s.support);
+        if (ref.empty()) {
+            Json pj = s.support;
+            ref = "__support_" + std::to_string(m_data.value("nextId", 1)) + "_" + std::to_string(++tmp);
+            pj["id"] = ref;
+            add["projections"].push_back(std::move(pj));
+        }
+        constraints.push_back({{"type", s.label == QStringLiteral("Mid") ? "midpoint" : "coincident"},
+                               {"refs", Json::array({id, ref + ".0" + s.supportSuffix})}, {"infer", true}});
+    }
     if (!s.curve.empty())   // "On", "Ext" (on the line past its end), a crossing's first
         constraints.push_back({{"type", "coincident"}, {"refs", Json::array({id, s.curve})}, {"infer", true}});
+    if (!s.quadrantCenter.empty())
+        constraints.push_back({{"type", s.quadrantVertical ? "vertical" : "horizontal"},
+                               {"refs", Json::array({id, s.quadrantCenter})}, {"infer", true}});
     if (!s.mid.empty())     // "Mid"
         constraints.push_back({{"type", "midpoint"}, {"refs", Json::array({id, s.mid})}, {"infer", true}});
     if (!s.curve2.empty())  // "X": on both
         constraints.push_back({{"type", "coincident"}, {"refs", Json::array({id, s.curve2})}, {"infer", true}});
-    return id;
 }
 
 namespace {
@@ -3966,31 +4794,23 @@ void SketchEditor::commitLine(const Snap& a, const Snap& b, const Json& dims)
     const double ang = std::atan2(b.v - a.v, b.u - a.u), near = 1.5 * kPi / 180;
     const bool ontoPoint = !b.point.empty() || !a.point.empty();
     const double offH = std::abs(std::remainder(ang, kPi)), offV = std::abs(std::remainder(ang - kPi / 2, kPi));
-    if (std::abs(a.v - b.v) < 1e-9 || (ontoPoint && offH < near))
+    const bool angled = std::any_of(dims.begin(), dims.end(), [](const Json& d) { return d.value("type", "") == "angle"; });
+    if (!angled && b.infer.empty() && (std::abs(a.v - b.v) < 1e-9 || (ontoPoint && offH < near)))
         inferredCons.push_back(inferred({{"type", "horizontal"}, {"refs", Json::array({"$c"})}}));
-    else if (std::abs(a.u - b.u) < 1e-9 || (ontoPoint && offV < near))
+    else if (!angled && b.infer.empty() && (std::abs(a.u - b.u) < 1e-9 || (ontoPoint && offV < near)))
         inferredCons.push_back(inferred({{"type", "vertical"}, {"refs", Json::array({"$c"})}}));
     Json r;
     Json full = add;
     full["constraints"] = inferredCons;
-    if (!dims.empty())
+    if (!dims.empty()) {
         full["dimensions"] = dims;
-    bool ok = apply({{"add", full}}, tr("Line"), &r);
-    if (!ok && !dims.empty()) {
-        // Without the typed angle (it may fight what's inferred), then without any.
-        Json lengths = Json::array();
-        for (const Json& d : dims)
-            if (d.value("type", "") != "angle")
-                lengths.push_back(d);
-        if (lengths.size() != dims.size() && !lengths.empty()) {
-            full["dimensions"] = lengths;
-            ok = apply({{"add", full}}, tr("Line"), &r);
-        }
-        if (!ok) {
-            full.erase("dimensions");
-            ok = apply({{"add", full}}, tr("Line"), &r);
-        }
+        for (auto& d : full["dimensions"])
+            if (d.value("type", "") == "angle")
+                d["vertex"] = pa;
     }
+    bool ok = apply({{"add", full}}, tr("Line"), &r);
+    if (!ok && angled)
+        return;   // never silently discard an explicit direction
     if (!ok) {
         Json some = add;
         some["constraints"] = cons;
@@ -4032,18 +4852,23 @@ void SketchEditor::commitMidpointLine(const Snap& mid, const Snap& end, const Js
     Json tie = cons;
     tie.push_back({{"type", "midpoint"}, {"refs", Json::array({pm, "$c"})}});
     Json withHV = tie;
-    if (std::abs(mid.v - end.v) < 1e-9)
+    const bool angled = std::any_of(dims.begin(), dims.end(), [](const Json& d) { return d.value("type", "") == "angle"; });
+    if (!angled && std::abs(mid.v - end.v) < 1e-9)
         withHV.push_back(inferred({{"type", "horizontal"}, {"refs", Json::array({"$c"})}}));
-    else if (std::abs(mid.u - end.u) < 1e-9)
+    else if (!angled && std::abs(mid.u - end.u) < 1e-9)
         withHV.push_back(inferred({{"type", "vertical"}, {"refs", Json::array({"$c"})}}));
     auto attempt = [&](const Json& constraints, bool withDims) {
         Json full = add;
         full["constraints"] = constraints;
-        if (withDims && !dims.empty())
+        if (withDims && !dims.empty()) {
             full["dimensions"] = dims;
+            for (auto& d : full["dimensions"])
+                if (d.value("type", "") == "angle")
+                    d["vertex"] = pm;
+        }
         return apply({{"add", full}}, tr("Midpoint line"));
     };
-    if (!dims.empty() && attempt(withHV, true))
+    if (!dims.empty() && (attempt(withHV, true) || angled))
         return;
     if (attempt(withHV, false) || attempt(tie, false))
         return;
@@ -4112,7 +4937,10 @@ void SketchEditor::commitCircle(const Snap& c, const Snap& rim, const Json& dims
     add["curves"].push_back({{"id", "$c"}, {"type", "circle"}, {"center", pc}, {"radius", r}});
     // The rim snapped to something: through a point, or tangent to a curve it's on (a line, circle
     // or arc; the click on it said where).
-    if (!rim.point.empty()) {
+    if (!rim.mid.empty() || !rim.curve2.empty() || !rim.quadrantCenter.empty() || rim.support.is_object()) {
+        const std::string on = pointRef(rim, add, tmp, cons);
+        cons.push_back(inferred({{"type", "coincident"}, {"refs", Json::array({on, "$c"})}}));
+    } else if (!rim.point.empty()) {
         cons.push_back(inferred({{"type", "coincident"}, {"refs", Json::array({rim.point, "$c"})}}));
     } else if (!rim.curve.empty() && rim.curve2.empty() && rim.mid.empty()) {
         const sk::Sketch* sh = shown();
@@ -4156,7 +4984,9 @@ void SketchEditor::commitArc3(const Snap& a, const Snap& b, const Snap& m)
 
 void SketchEditor::commitPoint(const Snap& p)
 {
-    if (!p.point.empty())
+    // A projected endpoint is a reference. The Point tool still needs to
+    // create the user's point and constrain it to that fixed location.
+    if (!p.point.empty() && !p.point.starts_with("__support_"))
         return;
     Json add = {{"points", Json::object()}};
     Json cons = Json::array();
@@ -4229,35 +5059,13 @@ void SketchEditor::finishClick(QPointF logical)
         commitPoint(s);
         return;
     case Tool::Slot:
-        if (m_clicks.size() < 2) {
-            stash();
-            m_clicks.push_back(s);
-        } else {
-            // The third click sets the width: its distance from the centre line, doubled.
-            const double ax = m_clicks[0].u, ay = m_clicks[0].v, bx = m_clicks[1].u, by = m_clicks[1].v;
-            const double l = std::max(std::hypot(bx - ax, by - ay), 1e-12);
-            const double w = 2 * std::abs(((bx - ax) * (s.v - ay) - (by - ay) * (s.u - ax)) / l);
-            auto spec = [](const Snap& sn) {
-                return sn.point.empty() ? Json::array({sn.u, sn.v}) : Json(sn.point);
-            };
-            Json tool = {{"type", "slot"}, {"center0", spec(m_clicks[0])}, {"center1", spec(m_clicks[1])},
-                         {"radius_guess", std::max(w / 2, 1e-3)}};
-            const Json dims = withPhase(typedDims);
-            for (const char* k : {"length", "width"})
-                for (const Json& d : dims)
-                    if (d.value("key", "") == k)
-                        tool[k] = d["value"];
-            make(tool, tr("Slot"));
-            m_clicks.clear();
-        }
-        return;
     case Tool::SlotOverall:
     case Tool::SlotCenter:
     case Tool::SlotArc3:
     case Tool::SlotArcCenter: {
-        // Its middle's clicks (two, or three for an arc), then one for the width.
         const size_t need = m_tool == Tool::SlotArc3 || m_tool == Tool::SlotArcCenter ? 4 : 3;
         if (m_clicks.size() + 1 < need) {
+            stash();
             m_clicks.push_back(s);
             if (m_tool == Tool::SlotArcCenter && m_clicks.size() == 2) {
                 m_arcSweep = 0;
@@ -4265,28 +5073,8 @@ void SketchEditor::finishClick(QPointF logical)
             }
             return;
         }
-        SlotPath sp;
-        const bool ok = slotPath(m_clicks, s, sp);
-        const std::vector<Snap> clicks = m_clicks;
-        m_clicks.clear();
-        if (!ok || !(sp.width > 1e-9)) {
-            emit status(tr("That slot doesn't fit"));
-            return;
-        }
-        if (sp.arc) {
-            const Snap& c0 = clicks[0];
-            const Json centre = m_tool == Tool::SlotArcCenter && !c0.point.empty() ? Json(c0.point)
-                                                                                   : Json::array({sp.cx, sp.cy});
-            make({{"type", "arc_slot"}, {"center", centre}, {"radius", sp.r}, {"start", sp.a0}, {"sweep", sp.sweep},
-                  {"width_guess", sp.width}},
-                 tr("Slot"));
-        } else {
-            Json tool = {{"type", "slot"}, {"center0", Json::array({sp.ax, sp.ay})}, {"center1", Json::array({sp.bx, sp.by})},
-                         {"radius_guess", sp.width / 2}};
-            if (m_tool == Tool::SlotCenter)
-                tool["center"] = clicks[0].point.empty() ? Json::array({clicks[0].u, clicks[0].v}) : Json(clicks[0].point);
-            make(tool, tr("Slot"));
-        }
+        auto clicks = std::exchange(m_clicks, {});
+        commitSlot(clicks, s, withPhase(typedDims));
         return;
     }
     case Tool::Polygon:
@@ -4603,6 +5391,9 @@ void SketchEditor::finishClick(QPointF logical)
 
 bool SketchEditor::make(Json tool, const QString& label, Json* made)
 {
+    // Tangent arcs are generated by the sketch maker, outside apply's add.curves path.
+    if (m_constructionMode && tool.value("type", "") == "tangent_arc")
+        tool["construction"] = true;
     Json r;
     if (!apply({{"make", Json::array({std::move(tool)})}}, label, &r))
         return false;
@@ -4659,6 +5450,8 @@ void SketchEditor::finishSpline(bool closed)
 
 bool SketchEditor::drawing() const
 {
+    if (m_paste)
+        return true;
     switch (m_tool) {
     case Tool::Ellipse:
     case Tool::Spline:
@@ -4829,7 +5622,7 @@ void SketchEditor::openCommand(Tool tool)
         if (m_cmdChain->isChecked()) {
             std::vector<std::string> all;
             for (const std::string& id : m_cmdItems)
-                for (const std::string& c : chainOf(id, false))
+                for (const std::string& c : chainOf(id, ChainMode::Connected))
                     if (std::find(all.begin(), all.end(), c) == all.end())
                         all.push_back(c);
             m_cmdItems = all;
@@ -5201,11 +5994,14 @@ bool SketchEditor::slotPath(const std::vector<Snap>& clicks, const Snap& cur, Sl
     } else if (m_tool == Tool::SlotArcCenter) {
         out.cx = c[0].u;
         out.cy = c[0].v;
-        out.r = std::hypot(c[1].u - c[0].u, c[1].v - c[0].v);
+        // snapAt resolves the actual sweep point, including any adjustment
+        // to a free radius. Use it for preview and commit alike.
+        out.r = std::hypot(c[2].u - c[0].u, c[2].v - c[0].v);
         out.a0 = std::atan2(c[1].v - c[0].v, c[1].u - c[0].u);
         double sweep = std::remainder(std::atan2(c[2].v - c[0].v, c[2].u - c[0].u) - out.a0, 2 * kPi);
-        if (std::abs(m_arcSweep) > 1e-6 && std::abs(std::remainder(m_arcSweep - sweep, 2 * kPi)) < 1e-3)
-            sweep = m_arcSweep;   // round the way the cursor went
+        // Follow the cursor around the long side, but keep the exact snapped angle.
+        if (m_arcSweep * sweep < 0 && std::abs(sweep) > 1e-6 && std::abs(m_arcSweep - sweep) > kPi)
+            sweep += std::copysign(2 * kPi, m_arcSweep);
         out.sweep = sweep;
     } else {
         const double ax = c[0].u, ay = c[0].v, bx = c[1].u, by = c[1].v;
@@ -5225,15 +6021,42 @@ bool SketchEditor::slotPath(const std::vector<Snap>& clicks, const Snap& cur, Sl
         return false;
     if (c.size() > mid) {
         const Snap& w = c[mid];
+        const bool snapped = !w.point.empty() || !w.curve.empty() || !w.mid.empty() || w.support.is_object();
         if (arc) {
-            out.width = 2 * std::abs(std::hypot(w.u - out.cx, w.v - out.cy) - out.r);
+            const double radial = std::hypot(w.u - out.cx, w.v - out.cy) - out.r;
+            out.width = 2 * std::abs(radial);
+            out.contact = radial >= 0 ? "outer" : "inner";
+            const double angle = std::atan2(w.v-out.cy, w.u-out.cx);
+            const double lo = out.a0 + std::min(0., out.sweep);
+            const double along = std::fmod(angle - lo + 6*kPi, 2*kPi);
+            if (snapped && along > std::abs(out.sweep) + 1e-8) {
+                auto distance = [&](double a) {
+                    return std::hypot(w.u-out.cx-out.r*std::cos(a), w.v-out.cy-out.r*std::sin(a));
+                };
+                const double first = distance(out.a0), last = distance(out.a0 + out.sweep);
+                out.contact = first < last ? "cap0" : "cap1";
+                out.width = 2 * std::min(first, last);
+            }
         } else {
             const double lx = out.bx - out.ax, ly = out.by - out.ay, l = std::hypot(lx, ly);
-            out.width = 2 * std::abs((lx * (w.v - out.ay) - ly * (w.u - out.ax)) / l);
+            const double along = (lx * (w.u-out.ax) + ly * (w.v-out.ay)) / l;
+            const double across = (lx * (w.v-out.ay) - ly * (w.u-out.ax)) / l;
+            out.width = 2 * std::abs(across);
+            out.contact = across >= 0 ? "top" : "bottom";
+            // A snap beyond a side lies on the round end. For Overall, the
+            // centre is itself one radius in from the chosen extremity.
+            const double x = std::min(along, l-along);
+            if (snapped && m_tool == Tool::SlotOverall && x > 1e-9 && x < std::abs(across)) {
+                out.width = (x*x + across*across) / x;
+                out.contact = along < l/2 ? "cap0" : "cap1";
+            } else if (snapped && m_tool != Tool::SlotOverall && x < 0) {
+                out.width = 2 * std::hypot(x, across);
+                out.contact = along < 0 ? "cap0" : "cap1";
+            }
             if (m_tool == Tool::SlotOverall) {
                 const double h = out.width / 2;
                 if (l <= 2 * h + 1e-9)
-                    return false;   // too wide for its length
+                    return false;
                 out.ax += lx / l * h;
                 out.ay += ly / l * h;
                 out.bx -= lx / l * h;
@@ -5242,6 +6065,131 @@ bool SketchEditor::slotPath(const std::vector<Snap>& clicks, const Snap& cur, Sl
         }
     }
     return true;
+}
+
+bool SketchEditor::SlotPath::roundCenter(double& x, double& y) const
+{
+    if (contact == "top" || contact == "bottom")
+        return false;
+    if (contact == "cap0" || contact == "cap1") {
+        const bool first = contact == "cap0";
+        const double angle = a0 + (first ? 0 : sweep);
+        x = arc ? cx + r*std::cos(angle) : first ? ax : bx;
+        y = arc ? cy + r*std::sin(angle) : first ? ay : by;
+    } else {
+        x = cx;
+        y = cy;
+    }
+    return true;
+}
+
+void SketchEditor::commitSlot(const std::vector<Snap>& clicks, const Snap& width, const Json& dims)
+{
+    SlotPath sp;
+    if (!slotPath(clicks, width, sp) || sp.width < 1e-9 || (sp.arc && sp.width >= 2*sp.r)) {
+        emit status(tr("That slot doesn't fit"));
+        return;
+    }
+    Json tool = {{"type", sp.arc ? "arc_slot" : "slot"}, {"bind", "$slot"}};
+    Json add = Json::object(), cons = Json::array();
+    int tmp = 0;
+    auto relation = [&](const char* kind, const std::string& a, const std::string& b) {
+        cons.push_back(inferred({{"type", kind}, {"refs", Json::array({a, b})}}));
+    };
+    auto attach = [&](const Snap& snap, const char* role) {
+        // A centre supplied at (0,0) already uses the sketch origin. Arc
+        // endpoints are generated independently, even at the origin.
+        if (snap.point == sk::kOrigin && (!sp.arc || std::string_view(role) == "center"))
+            return;
+        constrainSnap(snap, std::string("$slot.") + role, add, tmp, cons);
+    };
+    auto snapped = [](const Snap& snap) {
+        return !snap.point.empty() || !snap.curve.empty() || !snap.mid.empty() || snap.support.is_object();
+    };
+    if (sp.arc) {
+        tool["center"] = Json::array({sp.cx, sp.cy});
+        tool["radius"] = sp.r;
+        tool["start"] = sp.a0;
+        tool["sweep"] = sp.sweep;
+        tool["width_guess"] = sp.width;
+        if (m_tool == Tool::SlotArcCenter) {
+            attach(clicks[0], "center");
+            attach(clicks[1], "a");
+            attach(clicks[2], "b");
+        } else {
+            attach(clicks[0], "a");
+            attach(clicks[1], "b");
+            if (snapped(clicks[2]))
+                relation("coincident", pointRef(clicks[2], add, tmp, cons), "$slot.axis");
+        }
+    } else {
+        tool["center0"] = Json::array({sp.ax, sp.ay});
+        tool["center1"] = Json::array({sp.bx, sp.by});
+        tool["radius_guess"] = sp.width / 2;
+        for (const Json& d : dims)
+            if (d.value("key", "") == "length" || d.value("key", "") == "width")
+                tool[d["key"].get<std::string>()] = d["value"];
+        if (m_tool == Tool::SlotOverall) {
+            // The clicked tips lie on the axis and their respective caps.
+            // Constraining the cap centres here would shorten the actual slot.
+            for (int i = 0; i < 2; ++i)
+                if (snapped(clicks[i])) {
+                    const auto tip = pointRef(clicks[i], add, tmp, cons);
+                    relation("coincident", tip, "$slot.axis");
+                    relation("coincident", tip, i ? "$slot.cap1" : "$slot.cap0");
+                }
+        } else {
+            if (m_tool == Tool::SlotCenter) {
+                tool["center"] = Json::array({clicks[0].u, clicks[0].v});
+                attach(clicks[0], "center");
+            } else {
+                attach(clicks[0], "a");
+            }
+            attach(clicks[1], "b");
+        }
+        const auto& end = clicks[1];
+        if (end.infer == "center") {
+            if (const auto* c = shown() ? shown()->curve(end.inferRef) : nullptr; c && !c->center.empty())
+                relation("coincident", c->center, "$slot.axis");
+        } else if (!end.infer.empty() && !end.inferRef.empty()) {
+            relation(end.infer.c_str(), "$slot.axis", end.inferRef);
+        } else if (end.label == QStringLiteral("H") || end.label == QStringLiteral("V")) {
+            cons.push_back(inferred({{"type", end.label == QStringLiteral("H") ? "horizontal" : "vertical"},
+                                     {"refs", Json::array({"$slot.axis"})}}));
+        }
+    }
+    if (snapped(width) && !tool.contains("width")) {
+        const std::string boundary = "$slot." + sp.contact;
+        const auto* on = shown() && !width.curve.empty() ? shown()->curve(width.curve) : nullptr;
+        bool matched = false;
+        // A smooth landing on a line or round curve holds tangency. Only
+        // infer it where the two normals already agree at the picked point.
+        if (on && width.curve2.empty() && width.quadrantCenter.empty()) {
+            double cx = 0, cy = 0;
+            const bool straight = !sp.roundCenter(cx, cy);
+            const double nx = straight ? sp.ay-sp.by : width.u-cx;
+            const double ny = straight ? sp.bx-sp.ax : width.v-cy;
+            auto aligned = [&](double x, double y) {
+                const double scale = std::hypot(nx,ny) * std::hypot(x,y);
+                return scale > 1e-12 && std::abs(nx*y-ny*x) < 1e-6*scale;
+            };
+            if (on->type == sk::CurveType::Line) {
+                const auto *a = shown()->point(on->a), *b = shown()->point(on->b);
+                matched = a && b && aligned(a->y-b->y, b->x-a->x);
+                if (matched)
+                    relation(straight ? "collinear" : "tangent", boundary, on->id);
+            } else if (on->type == sk::CurveType::Circle || on->type == sk::CurveType::Arc) {
+                const auto* c = shown()->point(on->center);
+                matched = c && (straight || std::hypot(cx-c->x, cy-c->y) > 1e-6) && aligned(width.u-c->x, width.v-c->y);
+                if (matched)
+                    relation("tangent", boundary, on->id);
+            }
+        }
+        if (!matched)
+            relation("coincident", pointRef(width, add, tmp, cons), boundary);
+    }
+    add["constraints"] = std::move(cons);
+    apply({{"make", Json::array({std::move(tool)})}, {"add", std::move(add)}}, tr("Slot"));
 }
 
 bool SketchEditor::chamferAt(const std::string& corner, double& x1, double& y1, double& x2, double& y2) const
@@ -5337,7 +6285,7 @@ void SketchEditor::showProjectPicks()
     rebuildOverlay();
 }
 
-void SketchEditor::toggleProjectPick(const Json& pj, const cc::render::SelectionItem& item)
+void SketchEditor::toggleProjectPick(const Json& pj, const cc::render::SelectionItem& item, bool defer)
 {
     auto it = std::find(m_projPicks.begin(), m_projPicks.end(), pj);
     if (it != m_projPicks.end()) {
@@ -5363,6 +6311,75 @@ void SketchEditor::toggleProjectPick(const Json& pj, const cc::render::Selection
         }
         m_projPicks.push_back(pj);
         m_projSel.push_back(item);
+    }
+    if (!defer) {
+        showProjectPicks();
+        updateCommandPanel();
+    }
+}
+
+void SketchEditor::projectBox(const cc::render::SelectionBox& box)
+{
+    auto* view = m_viewport->view();
+    const QString filter = projectFilter();
+    const bool intersect = m_tool == Tool::Intersect, faces = filter == tr("Faces");
+    const bool bodies = intersect ? !faces : filter == tr("Bodies") || filter == tr("Outline");
+    const bool points = filter == tr("Points"), sketches = filter == tr("Sketches");
+    const bool toggle = box.modifiers.testFlag(Qt::ControlModifier);
+    auto pick = [&](const Json& pj, const cc::render::SelectionItem& item) {
+        if (toggle || std::find(m_projPicks.begin(), m_projPicks.end(), pj) == m_projPicks.end())
+            toggleProjectPick(pj, item, true);
+    };
+    if (!bodies && !faces && m_result && m_result->definition) {
+        const auto def = m_result->definition;
+        const auto target = def->indexOf(m_featureId);
+        std::set<std::string> whole;
+        for (const auto& ref : view->boxReferences(box)) {
+            const bool profile = ref.rfind("profile:", 0) == 0;
+            if (profile ? !sketches : ref.rfind("sketch:", 0) != 0)
+                continue;
+            const size_t begin = profile ? 8 : 7, end = profile ? ref.rfind(':') : ref.find('/');
+            if (end == std::string::npos || end <= begin)
+                continue;
+            const auto source = def->indexOf(ref.substr(begin, end - begin));
+            if (!source || !target || *source >= *target)
+                continue;
+            const auto& id = def->features[*source]->id;
+            const auto entity = ref.substr(end + 1);
+            if (sketches) {
+                if (whole.insert(id).second)
+                    pick({{"sketch", id}, {"whole", true}}, {});
+            } else if (!points && entity.rfind("curve:", 0) == 0) {
+                pick({{"sketch", id}, {"curve_ids", Json::array({entity.substr(6)})}}, {});
+            } else if (filter != tr("Edges") && entity.rfind("point:", 0) == 0) {
+                pick({{"sketch", id}, {"point_ids", Json::array({entity.substr(6)})}}, {});
+            }
+        }
+    }
+    if (!sketches) {
+        const cc::render::SelectionFilter kinds{bodies, faces, !bodies && !faces && !points, points};
+        for (const auto& item : view->boxItems(box, kinds)) {
+            Json pj{{"body", item.object}};
+            if (intersect)
+                pj["intersect"] = true;
+            if (bodies) {
+                if (!intersect)
+                    pj[filter == tr("Outline") ? "outline" : "whole"] = true;
+            } else if (points) {
+                pj["vertices"] = Json::array({item.index});
+            } else {
+                const int oi = m_viewport->scene().indexOf(item.object);
+                const auto& mesh = *m_viewport->scene().objects()[size_t(oi)].mesh;
+                const size_t mi = size_t(item.index);
+                if (!faces)
+                    pj["edges"] = Json::array({int(mesh.edges[mi].topoIndex)});
+                else if (intersect)
+                    pj["faces"] = Json::array({int(mesh.faces[mi].topoIndex)});
+                else
+                    pj["face"] = int(mesh.faces[mi].topoIndex);
+            }
+            pick(pj, item);
+        }
     }
     showProjectPicks();
     updateCommandPanel();
@@ -5545,17 +6562,18 @@ bool SketchEditor::commandTransform(Json& tool, std::function<std::array<double,
     return true;
 }
 
-std::vector<std::string> SketchEditor::chainOf(const std::string& id, bool tangentOnly) const
+std::vector<std::string> SketchEditor::chainOf(const std::string& id, ChainMode mode) const
 {
     // Lines and arcs joined end to end (a shared point, or ends at one place), up to where three
-    // or more meet; tangentOnly: just those that carry on smoothly.
+    // or more meet. A profile ignores construction geometry before counting branches.
     const sk::Sketch* s = shown();
     std::vector<std::string> out{id};
     const sk::Curve* c0 = s ? s->curve(id) : nullptr;
     if (!c0 || (c0->type != sk::CurveType::Line && c0->type != sk::CurveType::Arc))
         return out;
     auto chainable = [&](const sk::Curve& c) {
-        return (c.type == sk::CurveType::Line || c.type == sk::CurveType::Arc) && !s->isBuiltin(c.id);
+        return (c.type == sk::CurveType::Line || c.type == sk::CurveType::Arc) && !s->isBuiltin(c.id) &&
+               (mode != ChainMode::Profile || !c.construction);
     };
     auto pos = [&](const std::string& p) {
         const sk::Point* q = s->point(p);
@@ -5592,7 +6610,7 @@ std::vector<std::string> SketchEditor::chainOf(const std::string& id, bool tange
             const sk::Curve* o = there[0];
             if (in.count(o->id))
                 continue;
-            if (tangentOnly) {
+            if (mode == ChainMode::Tangent) {
                 const std::string oe = same(o->a, end) ? o->a : o->b;
                 const auto u = leaving(*c, end), w = leaving(*o, oe);
                 if (std::abs(u[0] * w[1] - u[1] * w[0]) > 1e-6 || u[0] * w[0] + u[1] * w[1] > 0)
@@ -5877,7 +6895,7 @@ void SketchEditor::commandPick(const Hit& h, QPointF logical)
         const bool had = std::find(m_cmdItems.begin(), m_cmdItems.end(), h.id) != m_cmdItems.end();
         std::vector<std::string> these{h.id};
         if (m_tool == Tool::Offset && m_cmdChain && m_cmdChain->isChecked())
-            these = chainOf(h.id, m_cmdTangent && m_cmdTangent->isChecked());
+            these = chainOf(h.id, m_cmdTangent && m_cmdTangent->isChecked() ? ChainMode::Tangent : ChainMode::Connected);
         for (const std::string& id : these) {
             auto it = std::find(m_cmdItems.begin(), m_cmdItems.end(), id);
             if (had && it != m_cmdItems.end())
@@ -6149,11 +7167,14 @@ std::vector<std::string> SketchEditor::similarCorners(const std::string& corner)
     if (!s || !cornerDirs(*s, corner, a, b))
         return out;
     const double angle = std::acos(std::clamp(a[0] * b[0] + a[1] * b[1], -1.0, 1.0));
+    // Start on one of the same two sides used by cornerDirs, never a center rectangle's diagonal.
     std::string seed;
     for (const sk::Curve& c : s->curves)
-        if (!s->isBuiltin(c.id) && (c.a == corner || c.b == corner))
+        if (!c.construction && !s->isBuiltin(c.id) && (c.a == corner || c.b == corner)) {
             seed = c.id;
-    std::vector<std::string> shape = chainOf(seed, false);
+            break;
+        }
+    const auto shape = chainOf(seed, ChainMode::Profile);
     std::set<std::string> ids(shape.begin(), shape.end());
     // Inside the shape (even-odd, its curves sampled): for the kind of a corner.
     std::vector<std::array<double, 4>> segs;
@@ -6219,26 +7240,11 @@ double SketchEditor::filletGuess(const std::string& corner) const
     // A round number about a fifth of the shorter line at the corner, small enough to fit the
     // angle between them.
     const sk::Sketch* s = shown();
-    const sk::Point* p = s ? s->point(corner) : nullptr;
-    if (!p)
+    std::array<double, 2> a, b;
+    double shortest;
+    if (!s || !cornerDirs(*s, corner, a, b, &shortest))
         return 2;
-    double shortest = 1e300, cosA = -1;
-    std::vector<std::pair<double, double>> dirs;
-    for (const sk::Curve& c : s->curves) {
-        if (c.type != sk::CurveType::Line || (c.a != corner && c.b != corner) || s->isBuiltin(c.id))
-            continue;
-        const sk::Point* q = s->point(c.a == corner ? c.b : c.a);
-        if (!q)
-            continue;
-        const double l = std::hypot(q->x - p->x, q->y - p->y);
-        if (l < 1e-9)
-            continue;
-        shortest = std::min(shortest, l);
-        dirs.push_back({(q->x - p->x) / l, (q->y - p->y) / l});
-    }
-    if (dirs.size() < 2 || shortest > 1e299)
-        return 2;
-    cosA = std::clamp(dirs[0].first * dirs[1].first + dirs[0].second * dirs[1].second, -1.0, 1.0);
+    const double cosA = std::clamp(a[0] * b[0] + a[1] * b[1], -1.0, 1.0);
     const double half = std::acos(cosA) / 2;
     // The arc's tangent points sit r / tan(half) from the corner: keep them within 40% of the line.
     double r = 0.2 * shortest;
@@ -6516,7 +7522,6 @@ void SketchEditor::askValue(const QString& initial, QPointF logical, std::functi
     // The box takes the mouse: the press that opened it (a double-click's) is over here, or
     // the next move would drag what it was on (the dimension stuck to the cursor).
     m_pressed = false;
-    m_boxing = false;
     m_editorCancel = std::move(cancel);
     m_editorAccepted = false;
     m_editor->setText(initial);
@@ -6592,6 +7597,7 @@ void SketchEditor::dimensionPick(const Hit& h, QPointF logical)
             return;
         }
         m_magicPoint.clear();
+        m_dimOptions = {};
         m_picks.clear();
     }
     if (!m_magicPoint.empty() && m_magicDir >= 0 && h.kind != Kind::Dimension) {
@@ -6599,10 +7605,12 @@ void SketchEditor::dimensionPick(const Hit& h, QPointF logical)
         return;
     }
     if (m_picks.empty()) {
-        m_radialSwap = false;   // a new dimension: the usual kind first
-        m_edgeTangent = false;
         m_magicPoint.clear();
         m_magicDir = -1;
+    }
+    if (m_picks.size() >= 2) {
+        placeDimension(logical);
+        return;
     }
     if (h.kind == Kind::Dimension) {
         editDimension(h.id, logical);
@@ -6614,12 +7622,16 @@ void SketchEditor::dimensionPick(const Hit& h, QPointF logical)
         return;
     }
     if (h.kind == Kind::Text) {
+        m_dimOptions = {};
         m_picks.clear();
         editText(h.id, logical, true);   // a text's dimension is its height
         return;
     }
+    if (!m_picks.empty() && m_picks.front().id == h.id)
+        return;
+    stageSupport(h);
     m_picks.push_back(h);
-    const sk::Sketch* s = shown();
+    const sk::Sketch* s = pickGeometry();
     // A line and one of its own ends (either order): SolidWorks' magic angle, four arrows at that end.
     if (m_picks.size() == 2 && s) {
         for (int k = 0; k < 2; ++k) {
@@ -6649,14 +7661,16 @@ void SketchEditor::dimensionPick(const Hit& h, QPointF logical)
             }
         }
         emit status(tr("Pick a second item, or click to place the dimension"));
+        rebuildOverlay();
         return;
     }
     emit status(tr("Click to place the dimension"));
+    rebuildOverlay();
 }
 
 void SketchEditor::placeDimension(QPointF logical)
 {
-    const sk::Sketch* s = shown();
+    const sk::Sketch* s = pickGeometry();
     if (!s || m_picks.empty())
         return;
     double u, v;
@@ -6664,14 +7678,20 @@ void SketchEditor::placeDimension(QPointF logical)
     Json dim;
     sk::Dimension probe;
     if (!buildDimension(u, v, dim, probe)) {
-        m_picks.clear();
+        // A near miss while picking the second item must not discard
+        // the first point (or a spline that also needs a second pick).
+        m_picks.resize(1);
+        emit status(tr("Pick a second item to dimension"));
+        rebuildOverlay();
         return;
     }
     double value = 0;
     try {
         value = sk::measure(*s, probe);
     } catch (const std::exception&) {
-        m_picks.clear();
+        m_picks.resize(1);
+        emit status(tr("Those items cannot be measured together. Pick a different target."));
+        rebuildOverlay();
         return;
     }
     const bool angle = dim["type"] == "angle";
@@ -6679,6 +7699,7 @@ void SketchEditor::placeDimension(QPointF logical)
                           : dim["type"] == "rho" ? QString::number(value, 'f', 3)
                                                  : units::format(value, units::length(*m_doc->definition()));
     const QString current = initial;
+    m_dimOptions = {};
     m_picks.clear();
     m_magicPoint.clear();
     m_magicDir = -1;
@@ -6711,7 +7732,7 @@ void SketchEditor::placeDimension(QPointF logical)
         apply({{"add", {{"dimensions", Json::array({k})}}}, {"redundant", "driven"}}, tr("Dimension"));
         rebuildOverlay();
     };
-    const bool scaleAll = kind == cc::doc::UnitKind::Length && value > 1e-9 && scalesAll();
+    const bool scaleAll = !m_pickGeometry && kind == cc::doc::UnitKind::Length && value > 1e-9 && scalesAll();
     *commit = [this, dim, unit, kind, logical, commit, keep, probe, scaleAll, value](const QString& text) mutable {
         m_doc->beginTransaction("Dimension");   // with the parameter it names, one undo step
         Json k = dim;
@@ -6736,8 +7757,14 @@ void SketchEditor::placeDimension(QPointF logical)
                     factor = 1.0;
             }
         }
-        const bool ok = apply({{"add", {{"dimensions", Json::array({k})}}}}, tr("Dimension"));
-        m_doc->commitTransaction();
+        // Determined dimensions are handled before opening the editor. Once
+        // a value is entered, keep the editor open if it cannot drive.
+        const bool ok = apply({{"add", {{"dimensions", Json::array({k})}}}, {"redundant", "error"}}, tr("Dimension"));
+        // A refused value must undo its preparatory scale as well.
+        if (ok)
+            m_doc->commitTransaction();
+        else
+            m_doc->abortTransaction();
         if (ok && factor != 1.0) {
             cc::render::Camera goal = m_viewport->camera();
             goal.scaleAbout(toWorld(0, 0), float(factor));
@@ -6755,9 +7782,28 @@ void SketchEditor::placeDimension(QPointF logical)
     rebuildOverlay();
 }
 
+// The solver can orient a length or a span between two positions. A
+// perpendicular distance to a line only has that choice in midpoint mode.
+static bool canOrientDistance(const sk::Sketch& s, const sk::Dimension& d)
+{
+    if (d.type != sk::DimensionType::Distance || d.doubled)
+        return false;
+    if (d.refs.size() == 1 || d.midpoint)
+        return true;
+    if (d.refs.size() != 2)
+        return false;
+    auto position = [&](const std::string& id) {
+        const auto* c = s.curve(id);
+        return c && d.edge && !c->center.empty() ? s.point(c->center) : s.point(id);
+    };
+    const auto *a = position(d.refs[0]), *b = position(d.refs[1]);
+    // Concentric rims measure a radial gap.
+    return a && b && (!d.edge || std::hypot(b->x - a->x, b->y - a->y) >= 1e-7);
+}
+
 bool SketchEditor::buildDimension(double u, double v, Json& dim, sk::Dimension& probe) const
 {
-    const sk::Sketch* s = shown();
+    const sk::Sketch* s = pickGeometry();
     if (!s || m_picks.empty())
         return false;
     dim = {{"id", "$k"}, {"at", Json::array({u, v})}};
@@ -6853,10 +7899,10 @@ bool SketchEditor::buildDimension(double u, double v, Json& dim, sk::Dimension& 
             return false;   // a spline alone has nothing to measure
         } else {
             // Fusion: circles get diameters, arcs radii (a right-click while placing it: the other).
-            const bool diameter = (c->type == sk::CurveType::Circle) != m_radialSwap;
-            dim["type"] = diameter ? "diameter" : "radius";
+            probe.type = m_dimOptions.radial.value_or(c->type == sk::CurveType::Circle
+                                                         ? sk::DimensionType::Diameter : sk::DimensionType::Radius);
+            dim["type"] = probe.type == sk::DimensionType::Diameter ? "diameter" : "radius";
             dim["refs"] = Json::array({ref});
-            probe.type = diameter ? sk::DimensionType::Diameter : sk::DimensionType::Radius;
         }
         probe.refs = {ref};
     } else {
@@ -6938,12 +7984,20 @@ bool SketchEditor::buildDimension(double u, double v, Json& dim, sk::Dimension& 
                 ra = a.id;
             if (round(cb))
                 rb = b.id;
-            dim["edge"] = m_edgeTangent ? "tangent" : "center";
-            probe.edge = m_edgeTangent ? 2 : 1;
+            const bool tangent = m_dimOptions.edge != DimensionOptions::Edge::Center;
+            dim["edge"] = tangent ? "tangent" : "center";
+            probe.edge = tangent ? 2 : 1;
+        }
+        if (probe.edge == 2 && m_dimOptions.edge == DimensionOptions::Edge::Outer) {
+            probe.side = sk::Dimension::OutsideSpan;
+            dim["side"] = probe.side;
         }
         dim["refs"] = Json::array({ra, rb});
         probe.refs = {ra, rb};
-        if (dim["type"] == "distance")
+        if (m_dimOptions.midpoint && probe.type == sk::DimensionType::Distance && !probe.edge && (lineA || lineB)) {
+            dim["midpoint"] = true;
+            probe.midpoint = true;
+        } else if (dim["type"] == "distance")
             for (int k = 0; k < 2; ++k) {
                 const sk::Curve* cl = s->curve(probe.refs[size_t(k)]);
                 if (!cl || !cl->centerline || cl->type != sk::CurveType::Line)
@@ -6961,6 +8015,15 @@ bool SketchEditor::buildDimension(double u, double v, Json& dim, sk::Dimension& 
                 }
                 break;
             }
+    }
+    // Override the automatic proposal before computing the value, solver
+    // preview and label offset. Explicit Aligned must also clear an axis.
+    if (m_dimOptions.orientation && canOrientDistance(*s, probe)) {
+        probe.orient = *m_dimOptions.orientation;
+        if (probe.orient == sk::Orientation::Aligned)
+            dim.erase("orient");
+        else
+            dim["orient"] = probe.orient == sk::Orientation::Horizontal ? "horizontal" : "vertical";
     }
     if (dim["type"] == "angle" && !dim.contains("vertex")) {
         // Which of the four angles between two lines: the one the value is put in (Fusion). The
@@ -7212,7 +8275,9 @@ bool SketchEditor::overConstrains(const sk::Dimension& probe) const
     if (!m_solved)
         return false;
     std::string key = std::to_string(reinterpret_cast<uintptr_t>(m_solved.get())) + "|" + std::to_string(int(probe.type)) +
-                      "|" + std::to_string(int(probe.orient)) + "|" + std::to_string(probe.flip);
+                      "|" + std::to_string(int(probe.orient)) + "|" + std::to_string(probe.flip) +
+                      "|" + std::to_string(probe.edge) + "|" + std::to_string(probe.side) +
+                      "|" + std::to_string(probe.midpoint) + "|" + std::to_string(probe.doubled);
     for (const std::string& r : probe.refs)
         key += "|" + r;
     if (key == m_overKey)
@@ -7220,7 +8285,7 @@ bool SketchEditor::overConstrains(const sk::Dimension& probe) const
     m_overKey = key;
     m_overValue = false;
     try {
-        sk::Sketch t = *m_solved;
+        sk::Sketch t = *pickGeometry();
         sk::Dimension d = probe;
         d.id = "$overconstrains";
         d.driven = false;
@@ -7368,7 +8433,8 @@ SketchEditor::Snap SketchEditor::typedEnd(const Snap& cur) const
         const double l = length(0, std::hypot(dx, dy));
         double th = std::atan2(dy, dx);
         if (!m_typed[1].isEmpty())
-            th = evaluate(withUnit(valueExpr(m_typed[1]), "deg"), th, cc::doc::UnitKind::Angle);
+            th = evaluate(fixExpression(withUnit(valueExpr(m_typed[1]), "deg"), cc::doc::UnitKind::Angle),
+                          th, cc::doc::UnitKind::Angle);
         e.u = a.u + l * std::cos(th);
         e.v = a.v + l * std::sin(th);
         break;
@@ -7377,7 +8443,8 @@ SketchEditor::Snap SketchEditor::typedEnd(const Snap& cur) const
         const double l = length(0, 2 * std::hypot(dx, dy)) / 2;
         double th = std::atan2(dy, dx);
         if (!m_typed[1].isEmpty())
-            th = evaluate(withUnit(valueExpr(m_typed[1]), "deg"), th, cc::doc::UnitKind::Angle);
+            th = evaluate(fixExpression(withUnit(valueExpr(m_typed[1]), "deg"), cc::doc::UnitKind::Angle),
+                          th, cc::doc::UnitKind::Angle);
         e.u = a.u + l * std::cos(th);
         e.v = a.v + l * std::sin(th);
         break;
@@ -7463,9 +8530,12 @@ Json SketchEditor::typedDimensions()
     case Tool::Line:
     case Tool::MidpointLine:
         add(0, "distance", "$c", "mm");
-        if (!m_typed[1].isEmpty())   // its angle, from the sketch's X (Fusion keeps it as a dimension)
+        // Preview uses atan2(dy, dx), i.e. the directed turn from +X
+        // to the line. With the line first in refs this is branch -1.
+        // Choosing the nearest unsigned wedge can mirror a clockwise line.
+        if (!m_typed[1].isEmpty())
             dims.push_back({{"id", "$k1"},
-                            {"type", "angle"},
+                            {"type", "angle"}, {"flip", -1},
                             {"refs", Json::array({"$c", sk::kAxisX})},
                             {"value", valueText(m_typed[1], "deg", cc::doc::UnitKind::Angle).toStdString()}});
         break;
@@ -7607,17 +8677,36 @@ bool SketchEditor::labelCenter(const std::string& id, QPointF& at) const
     return false;
 }
 
-void SketchEditor::dimensionMenu(const std::string& id, QPoint global)
+void SketchEditor::dimensionMenu(const QMouseEvent& event, const std::string& id)
 {
-    const sk::Sketch* s = shown();
+    const bool placing = id.empty();
+    const auto* s = placing ? pickGeometry() : shown();
     if (!s)
         return;
+    const QPoint global = event.globalPosition().toPoint();
+    sk::Dimension preview;
     const sk::Dimension* dim = nullptr;
-    for (const sk::Dimension& d : s->dimensions)
-        if (d.id == id)
-            dim = &d;
-    if (!dim)
-        return;
+    bool awaitingPoint = false;
+    if (placing) {
+        m_cursor = event.position();
+        m_haveCursor = true;
+        double u, v;
+        Json data;
+        if (toSketch(m_cursor, u, v) && buildDimension(u, v, data, preview)) {
+            dim = &preview;
+        } else {
+            // The user may choose a direction before picking either point.
+            awaitingPoint = m_picks.empty() || (m_picks.size() == 1 && m_picks.front().kind == Kind::Point);
+            preview = {};
+            dim = &preview;
+        }
+    } else {
+        for (const auto& d : s->dimensions)
+            if (d.id == id)
+                dim = &d;
+        if (!dim)
+            return;
+    }
     using DT = sk::DimensionType;
     using OR = sk::Orientation;
     auto isLine = [&](const std::string& r) {
@@ -7628,11 +8717,10 @@ void SketchEditor::dimensionMenu(const std::string& id, QPoint global)
     const bool distance = dim->type == DT::Distance && !dim->doubled;
     const bool withLine = distance && r.size() == 2 && (isLine(r[0]) || isLine(r[1])) &&
                           (isLine(r[0]) || s->point(r[0])) && (isLine(r[1]) || s->point(r[1]));
-    // Aligned / horizontal / vertical: between two ends (a line's, two points, a midpoint).
-    const bool oriented = distance && (r.size() == 1 || (s->point(r[0]) && s->point(r[1])) || dim->midpoint);
+    const bool oriented = awaitingPoint || canOrientDistance(*s, *dim);
     const bool radial = dim->type == DT::Radius || dim->type == DT::Diameter;
     const bool edged = dim->type == DT::Distance && dim->edge != 0;
-    if (!oriented && !withLine && !radial && !edged)
+    if (!placing && !oriented && !withLine && !radial && !edged)
         return;
     // A change: the dimension patched, its value what the sketch measures now that way (the
     // geometry stays put, as in Fusion); a radius <-> diameter keeps its expression.
@@ -7651,8 +8739,11 @@ void SketchEditor::dimensionMenu(const std::string& id, QPoint global)
         Json p = Json::object();
         how(d, p);
         p["flip"] = nullptr;   // the sign branch again, for the new way of measuring
-        p["side"] = nullptr;   // (and a tangent's side: by the geometry as it is)
-        d.side = 0;
+        // An orientation change can turn a gap into an overlap. Re-evaluate
+        // the inner branch, but keep an explicit outside span.
+        if (d.edge != 2 || d.side != sk::Dimension::OutsideSpan)
+            d.side = 0;
+        p["side"] = d.side ? Json(d.side) : Json();
         Json args = {{"patch", {{id, p}}}};
         if (!d.driven) {
             QString value = QString::number(sk::measure(*sk, d), 'g', 12) + " mm";
@@ -7693,17 +8784,30 @@ void SketchEditor::dimensionMenu(const std::string& id, QPoint global)
     };
     if (oriented) {
         auto* g = new QActionGroup(menu);
+        // Automatic remains distinct from the proposed axis so selecting
+        // that same axis pins it while the cursor moves to place the label.
+        const auto selected = placing ? m_dimOptions.orientation : std::optional<OR>(dim->orient);
+        if (placing)
+            radio(g, tr("A&utomatic"), !selected, [this] {
+                m_dimOptions.orientation.reset();
+                rebuildOverlay();
+            });
         auto orient = [&](OR o, const char* name) {
-            return [change, o, name] {
+            return [this, placing, change, o, name] {
+                if (placing) {
+                    m_dimOptions.orientation = o;
+                    rebuildOverlay();
+                    return;
+                }
                 change([o, name](sk::Dimension& d, Json& p) {
                     d.orient = o;
                     p["orient"] = o == OR::Aligned ? Json() : Json(name);
                 }, tr("Dimension orientation"));
             };
         };
-        radio(g, tr("&Aligned"), dim->orient == OR::Aligned, orient(OR::Aligned, "aligned"));
-        radio(g, tr("&Horizontal"), dim->orient == OR::Horizontal, orient(OR::Horizontal, "horizontal"));
-        radio(g, tr("&Vertical"), dim->orient == OR::Vertical, orient(OR::Vertical, "vertical"));
+        radio(g, tr("&Aligned"), selected == OR::Aligned, orient(OR::Aligned, "aligned"));
+        radio(g, tr("&Horizontal"), selected == OR::Horizontal, orient(OR::Horizontal, "horizontal"));
+        radio(g, tr("&Vertical"), selected == OR::Vertical, orient(OR::Vertical, "vertical"));
     }
     if (withLine) {
         if (oriented)
@@ -7712,7 +8816,14 @@ void SketchEditor::dimensionMenu(const std::string& id, QPoint global)
         a->setCheckable(true);
         a->setChecked(dim->midpoint);
         const bool was = dim->midpoint;
-        connect(a, &QAction::triggered, this, [change, was] {
+        connect(a, &QAction::triggered, this, [this, placing, change, was] {
+            if (placing) {
+                m_dimOptions.midpoint = !was;
+                if (was)
+                    m_dimOptions.orientation.reset();
+                rebuildOverlay();
+                return;
+            }
             change([was](sk::Dimension& d, Json& p) {
                 d.midpoint = !was;
                 p["midpoint"] = was ? Json() : Json(true);
@@ -7727,21 +8838,37 @@ void SketchEditor::dimensionMenu(const std::string& id, QPoint global)
         if (!menu->actions().isEmpty())
             menu->addSeparator();
         auto* g = new QActionGroup(menu);
-        auto edge = [&](int e, const char* name) {
-            return [change, e, name] {
-                change([e, name](sk::Dimension& d, Json& p) {
-                    d.edge = e;
-                    p["edge"] = name;
+        using Edge = DimensionOptions::Edge;
+        auto edge = [&](Edge choice) {
+            return [this, placing, change, choice] {
+                if (placing) {
+                    m_dimOptions.edge = choice;
+                    rebuildOverlay();
+                    return;
+                }
+                change([choice](sk::Dimension& d, Json& p) {
+                    d.edge = choice == Edge::Center ? 1 : 2;
+                    d.side = choice == Edge::Outer ? sk::Dimension::OutsideSpan : 0;
+                    p["edge"] = d.edge == 1 ? "center" : "tangent";
                 }, tr("Dimension from centre / edge"));
             };
         };
-        radio(g, tr("&Center"), dim->edge == 1, edge(1, "center"));
-        radio(g, tr("&Tangent"), dim->edge == 2, edge(2, "tangent"));
+        const bool outer = dim->side == sk::Dimension::OutsideSpan;
+        // Coincident centres have only the radial gap and the outside span.
+        if (oriented || r.size() != 2 || isLine(r[0]) || isLine(r[1]) || s->point(r[0]) || s->point(r[1]))
+            radio(g, tr("&Center"), dim->edge == 1, edge(Edge::Center));
+        radio(g, tr("Tangent &Outer"), dim->edge == 2 && outer, edge(Edge::Outer));
+        radio(g, tr("Tangent &Inner"), dim->edge == 2 && !outer, edge(Edge::Inner));
     }
     if (radial) {
         auto* g = new QActionGroup(menu);
         auto type = [&](DT t, const char* name) {
-            return [change, t, name] {
+            return [this, placing, change, t, name] {
+                if (placing) {
+                    m_dimOptions.radial = t;
+                    rebuildOverlay();
+                    return;
+                }
                 change([t, name](sk::Dimension& d, Json& p) {
                     d.type = t;
                     p["type"] = name;
@@ -7750,6 +8877,11 @@ void SketchEditor::dimensionMenu(const std::string& id, QPoint global)
         };
         radio(g, tr("&Radius"), dim->type == DT::Radius, type(DT::Radius, "radius"));
         radio(g, tr("&Diameter"), dim->type == DT::Diameter, type(DT::Diameter, "diameter"));
+    }
+    if (placing && !m_picks.empty()) {
+        if (!menu->actions().isEmpty())
+            menu->addSeparator();
+        menu->addAction(tr("Cancel dimension"), this, &SketchEditor::resetTool);
     }
     // (Not exec: a script's input goes on reaching it. After this press is done with: opened
     // during it, Windows closes it again at once.)
@@ -7847,21 +8979,251 @@ void SketchEditor::piercePick(const Hit& h, QPointF logical)
     }
 }
 
-void SketchEditor::constraintPick(const Hit& h)
+bool SketchEditor::canBoxSelect()
 {
-    if (h.kind == Kind::None || h.kind == Kind::Dimension)
+    if (!m_pressed || m_dragging || m_cmdDragging || m_filletPreview || m_paste)
+        return false;
+    if (m_tool == Tool::Select)
+        return m_pressHit.kind == Kind::None;
+    if (m_tool == Tool::Dimension)
+        return m_pressHit.kind == Kind::None && m_magicPoint.empty() && m_picks.size() < 2;
+    if (m_tool >= Tool::Coincident && m_pressHit.kind != Kind::None)
+        return false;
+    if (m_panel && m_tool != Tool::Text) {
+        // Free Move can still be dragged by its geometry.
+        return !isMoveTool(m_tool) || m_cmdItems.empty() || m_pressHit.kind == Kind::None;
+    }
+    return m_tool >= Tool::Coincident || m_tool == Tool::PathLength || m_tool == Tool::Fillet;
+}
+
+void SketchEditor::selectBox(const cc::render::SelectionBox& box)
+{
+    const auto* s = shown();
+    if (!s)
         return;
-    m_picks.push_back(h);
-    if (!tryConstraint() && m_picks.size() >= 3) {
-        m_picks.clear();
-        emit status(tr("Those can't take that constraint"));
+    if (m_tool == Tool::Project || m_tool == Tool::Intersect) {
+        projectBox(box);
+        return;
+    }
+    const auto* view = m_viewport->view();
+    const bool toggle = box.modifiers.testFlag(Qt::ControlModifier);
+    std::vector<Hit> hits;
+    QPointF px;
+    for (const auto& p : s->points)
+        if (!s->isBuiltin(p.id) && !offCurve(*s, p.id) && view->toPixels(toWorld(p.x, p.y), px) && box.rect.contains(px))
+            hits.push_back({Kind::Point, p.id, p.x, p.y});
+
+    // Test the drawn segments in screen space. A thin crossing box can cut a
+    // long line between any two samples, including on an oblique sketch.
+    for (const auto& c : s->curves) {
+        if (s->isBuiltin(c.id))
+            continue;
+        try {
+            const auto points = sk::sampleCurve(*s, c, 96);
+            if (points.size() < 2)
+                continue;
+            bool hit = !box.crossing, valid = false;
+            QPointF prev;
+            for (size_t i = 0; i < points.size(); ++i) {
+                const bool ok = view->toPixels(toWorld(points[i][0], points[i][1]), px);
+                if (i && (ok && valid && box.segment(prev, px)) == box.crossing) {
+                    hit = box.crossing;
+                    break;
+                }
+                valid = ok;
+                prev = px;
+            }
+            if (hit)
+                hits.push_back({Kind::Curve, c.id, points.front()[0], points.front()[1]});
+        } catch (const std::exception&) {
+            // An incomplete curve has no selectable span.
+        }
+    }
+    if (m_tool == Tool::Select || isMoveTool(m_tool)) {
+        for (const auto& t : m_texts) {
+            const auto* a = s->point(t.anchor);
+            if (!a)
+                continue;
+            const auto x = a->x + t.lo[0], y = a->y + t.lo[1], x1 = a->x + t.hi[0], y1 = a->y + t.hi[1];
+            QPointF p, q, r, u;
+            if (view->toPixels(toWorld(x,y), p) && view->toPixels(toWorld(x1,y), q) &&
+                view->toPixels(toWorld(x1,y1), r) && view->toPixels(toWorld(x,y1), u)) {
+                const bool first = box.triangle(p, q, r), last = box.triangle(p, r, u);
+                if (box.crossing ? first || last : first && last)
+                    hits.push_back({Kind::Text, t.id, x, y});
+            }
+        }
+    }
+    if (m_tool == Tool::Select) {
+        if (!toggle && !(box.modifiers & Qt::ShiftModifier))
+            m_selection.clear();
+        for (const auto& h : hits)
+            if (!toggle || !m_selection.erase(h.id))
+                m_selection.insert(h.id);
+        rebuildOverlay();
+        return;
+    }
+    if (hits.empty())
+        return;
+    auto isPoint = [](const Hit& h) { return h.kind == Kind::Point; };
+    auto isLine = [&](const Hit& h) {
+        const auto* c = s->curve(h.id);
+        return c && c->type == sk::CurveType::Line;
+    };
+    if (m_tool == Tool::Fillet || m_tool == Tool::Chamfer) {
+        std::erase_if(hits, [&](const Hit& h) {
+            std::array<double, 2> a, b;
+            return !isPoint(h) || !cornerDirs(*s, h.id, a, b);
+        });
+        if (hits.empty()) {
+            emit status(tr("Enclose the corners where two lines meet"));
+            return;
+        }
+        if (m_tool == Tool::Fillet) {
+            pickClick(hits.front(), box.rect.center());
+            if (m_filletPreview)
+                for (size_t i = 1; i < hits.size(); ++i)
+                    m_filletPreview->on.insert(hits[i].id);
+            rebuildOverlay();
+            return;
+        }
+    }
+    if (m_panel) {
+        const int field = m_panel->active();
+        if (field != m_fItems && m_tool != Tool::Chamfer) {
+            const bool axis = field == m_fLine || field == m_fLine2 || field == m_fDir;
+            std::erase_if(hits, [&](const Hit& h) { return axis ? !isLine(h) : !isPoint(h); });
+            if (hits.size() == 1)
+                commandPick(hits.front(), box.rect.center());
+            else
+                emit status(tr("Select just one reference for this field"));
+            return;
+        }
+        std::set<std::string> added;
+        auto include = [&](const std::string& id) {
+            if (!added.insert(id).second)
+                return;
+            auto it = std::find(m_cmdItems.begin(), m_cmdItems.end(), id);
+            if (it == m_cmdItems.end())
+                m_cmdItems.push_back(id);
+            else if (toggle)
+                m_cmdItems.erase(it);
+        };
+        for (const auto& h : hits) {
+            if (h.kind != Kind::Curve && !isMoveTool(m_tool) && m_tool != Tool::Chamfer)
+                continue;
+            if (m_tool == Tool::Offset && m_cmdChain && m_cmdChain->isChecked()) {
+                if (!added.count(h.id))
+                    for (const auto& id : chainOf(h.id, m_cmdTangent && m_cmdTangent->isChecked() ? ChainMode::Tangent : ChainMode::Connected))
+                        include(id);
+            } else {
+                include(h.id);
+            }
+        }
+        updateCommandPanel();
+        rebuildOverlay();
+        return;
+    }
+    if (m_tool == Tool::Pierce) {
+        std::erase_if(hits, [&](const Hit& h) { return !isPoint(h); });
+        if (hits.size() == 1 && m_picks.empty())
+            piercePick(hits.front(), box.rect.center());
+        else
+            emit status(tr("Choose one sketch point and click its piercing curve"));
+        rebuildOverlay();
+        return;
+    }
+    if (m_tool == Tool::PathLength)
+        std::erase_if(hits, isPoint);
+    if (m_tool == Tool::Dimension) {
+        if (std::any_of(hits.begin(), hits.end(), [](const Hit& h) { return h.kind == Kind::Curve; }))
+            std::erase_if(hits, isPoint);
+        if (hits.size() + m_picks.size() > 2) {
+            emit status(tr("Select up to two items to dimension"));
+            return;
+        }
+        for (const auto& h : hits)
+            dimensionPick(h, box.rect.center());
+        return;
+    }
+    // A crossing over ends of several long lines is a point alignment.
+    if (m_tool == Tool::HorizontalVertical && box.crossing &&
+        std::count_if(hits.begin(), hits.end(), isPoint) >= 2)
+        std::erase_if(hits, [&](const Hit& h) { return !isPoint(h); });
+    const auto prior = m_picks;
+    for (const auto& h : hits) {
+        auto it = std::find_if(m_picks.begin(), m_picks.end(), [&](const Hit& p) { return h.id == p.id; });
+        if (it == m_picks.end())
+            m_picks.push_back(h);
+        else if (toggle)
+            m_picks.erase(it);
+    }
+    if (m_tool >= Tool::Coincident && !m_picks.empty() && !tryConstraint(true)) {
+        const size_t need = m_tool == Tool::Symmetric ? 3 : 2;
+        if (m_picks.size() >= need) {
+            m_picks = prior;
+            emit status(tr("That selection cannot take this constraint"));
+        } else {
+            emit status(tr("Pick the remaining items to constrain"));
+        }
     }
     rebuildOverlay();
 }
 
-bool SketchEditor::tryConstraint()
+void SketchEditor::constraintPick(const Hit& h)
 {
-    const sk::Sketch* s = shown();
+    if (h.kind == Kind::None || h.kind == Kind::Dimension)
+        return;
+    if (std::any_of(m_picks.begin(), m_picks.end(), [&](const Hit& p) { return h.id == p.id; }))
+        return;
+    stageSupport(h);
+    m_picks.push_back(h);
+    if (!tryConstraint() && m_picks.size() >= (m_tool == Tool::Symmetric ? 3u : 2u)) {
+        m_picks.pop_back();
+        m_pickGeometry.reset();
+        for (const auto& pick : m_picks)
+            stageSupport(pick);
+        emit status(tr("Those can't take that constraint. Pick another target."));
+    }
+    rebuildOverlay();
+}
+
+// A failed parallel solve can implicate an entire chain of driving dimensions.
+// Offer a single, local replacement only if it solves on a private copy. Never
+// guess between two perpendiculars or relax a dimension to make the lines fit.
+static std::string replaceablePerpendicular(const sk::Sketch& sketch, const std::vector<std::string>& lines,
+                                            const std::set<std::string>& conflicts)
+{
+    std::string id;
+    for (const auto& k : sketch.constraints) {
+        if (k.type != sk::ConstraintType::Perpendicular || !conflicts.count(k.id) || k.refs.size() != 2)
+            continue;
+        if (std::none_of(k.refs.begin(), k.refs.end(), [&](const auto& ref) {
+                return ref == lines[0] || ref == lines[1];
+            }))
+            continue;
+        if (!id.empty())
+            return {};
+        id = k.id;
+    }
+    if (id.empty())
+        return {};
+    sk::Sketch trial = sketch;
+    std::erase_if(trial.constraints, [&](const auto& k) { return k.id == id; });
+    trial.constraints.push_back({"$parallel", sk::ConstraintType::Parallel, lines});
+    sk::SolveOptions opt;
+    opt.continuation = true;
+    opt.checkLast = {"$parallel"};
+    const auto result = sk::solve(trial, opt);
+    if (!result.ok || result.flipped || !result.collapsed.empty() || sk::changesTangent(sketch, trial) ||
+        std::find(result.redundant.begin(), result.redundant.end(), "$parallel") != result.redundant.end())
+        return {};
+    return id;
+}
+
+bool SketchEditor::tryConstraint(bool fromSelection)
+{
+    const sk::Sketch* s = pickGeometry();
     if (!s)
         return false;
     std::vector<std::string> ids;
@@ -7880,6 +9242,41 @@ bool SketchEditor::tryConstraint()
         const sk::Curve* c = s->curve(id);
         return c && (c->type == sk::CurveType::Circle || c->type == sk::CurveType::Arc);
     };
+    if (fromSelection) {
+        // A box around a whole curve includes its endpoints and centre. Do
+        // not treat those as additional operands of a curve constraint.
+        std::set<std::string> owned;
+        for (const auto& id : ids)
+            if (const auto* c = s->curve(id)) {
+                owned.insert({c->a, c->b, c->center, c->apex});
+                owned.insert(c->poles.begin(), c->poles.end());
+            }
+        const bool alignPoints = m_tool == Tool::HorizontalVertical &&
+            std::count_if(ids.begin(), ids.end(), [&](const auto& id) { return isPoint(id) && !owned.count(id); }) >= 2;
+        std::erase_if(m_picks, [&](const Hit& h) {
+            if (alignPoints)
+                return !isPoint(h.id) || owned.count(h.id);
+            if (isPoint(h.id) && owned.count(h.id))
+                return true;
+            switch (m_tool) {
+            case Tool::HorizontalVertical: return !isPoint(h.id) && !isLine(h.id);
+            case Tool::Parallel:
+            case Tool::Collinear: return !isLine(h.id);
+            case Tool::Equal: return !isLine(h.id) && !isRound(h.id);
+            case Tool::Concentric: return !isPoint(h.id) && !isRound(h.id);
+            case Tool::Perpendicular:
+            case Tool::Tangent:
+            case Tool::Curvature:
+            case Tool::EqualLength: return !s->curve(h.id);
+            default: return false;
+            }
+        });
+        ids.clear();
+        for (const auto& h : m_picks)
+            ids.push_back(h.id);
+        if (ids.empty())
+            return false;
+    }
     // Fix / Unfix (Fusion's one toggle): what is fixed already comes loose; the rest is fixed.
     if (m_tool == Tool::Fix && !ids.empty()) {
         std::set<std::string> fixed;
@@ -7925,7 +9322,33 @@ bool SketchEditor::tryConstraint()
         Json cons = Json::array();
         const bool lines = std::all_of(ids.begin(), ids.end(), isLine);
         const bool rounds = std::all_of(ids.begin(), ids.end(), isRound);
-        if (m_tool == Tool::HorizontalVertical && lines) {
+        if (m_tool == Tool::HorizontalVertical && std::all_of(ids.begin(), ids.end(), isPoint)) {
+            const auto* first = s->point(ids.front());
+            double xmin = first->x, xmax = xmin, ymin = first->y, ymax = ymin;
+            for (const auto& id : ids) {
+                const auto* p = s->point(id);
+                xmin = std::min(xmin, p->x);
+                xmax = std::max(xmax, p->x);
+                ymin = std::min(ymin, p->y);
+                ymax = std::max(ymax, p->y);
+            }
+            const char* type = xmax - xmin >= ymax - ymin ? "horizontal" : "vertical";
+            for (size_t i = 1; i < ids.size(); ++i)
+                cons.push_back({{"type", type}, {"refs", Json::array({ids.front(), ids[i]})}});
+        } else if (fromSelection && m_tool == Tool::Coincident &&
+                   std::count_if(ids.begin(), ids.end(), isPoint) >= int(ids.size()) - 1) {
+            // One curve is the common reference for all enclosed points.
+            const auto curve = std::find_if(ids.begin(), ids.end(), [&](const auto& id) { return s->curve(id); });
+            const auto& anchor = curve == ids.end() ? ids.front() : *curve;
+            for (const auto& id : ids)
+                if (id != anchor)
+                    cons.push_back({{"type", "coincident"}, {"refs", Json::array({anchor, id})}});
+        } else if (fromSelection && ((m_tool == Tool::Perpendicular && lines) ||
+                                     (m_tool == Tool::Tangent && isCirc(ids.front())))) {
+            const char* type = m_tool == Tool::Tangent ? "tangent" : "perpendicular";
+            for (size_t i = 1; i < ids.size(); ++i)
+                cons.push_back({{"type", type}, {"refs", Json::array({ids.front(), ids[i]})}});
+        } else if (m_tool == Tool::HorizontalVertical && lines) {
             for (const std::string& id : ids) {
                 const sk::Curve* c = s->curve(id);
                 const sk::Point *a = s->point(c->a), *b = s->point(c->b);
@@ -8009,8 +9432,18 @@ bool SketchEditor::tryConstraint()
     }
     if (type.empty())
         return false;
+    if (const auto kind = sk::constraintTypeFromName(type); kind && s) {
+        const auto key = sk::relationKey(*kind, ids);
+        if (!key.empty())
+            for (const auto& existing : s->constraints)
+                if (existing.type == *kind && sk::relationKey(existing.type, existing.refs, existing.half) == key) {
+                    emit status(tr("These items already have that constraint"));
+                    m_picks.clear();
+                    return true;
+                }
+    }
     Json edit = {{"add", {{"constraints", Json::array({{{"type", type}, {"refs", refs}}})}}}};
-    if (type == "coincident") {
+    if (type == "coincident" && !m_pickGeometry) {
         // The first picked holds where it is (its points, a curve's all), the second moves to it.
         Json hold = Json::array();
         auto holdPoint = [&](const std::string& id) {
@@ -8026,9 +9459,32 @@ bool SketchEditor::tryConstraint()
         if (!hold.empty())
             edit["drag"] = hold;
     }
-    if (!apply(edit, tr("Constraint")) && edit.contains("drag")) {
+    const bool accepted = apply(edit, tr("Constraint"));
+    if (!accepted && edit.contains("drag")) {
         edit.erase("drag");
         apply(edit, tr("Constraint"));
+    } else if (!accepted && type == "parallel" && !m_pickGeometry && !m_conflicts.empty() && m_failed.empty()) {
+        const auto id = replaceablePerpendicular(*s, refs, m_conflicts);
+        if (!id.empty()) {
+            m_conflicts = {id};
+            emit status(tr("The perpendicular constraint shown in red prevents these lines from being parallel."));
+            auto* menu = new QMenu(m_viewport);
+            menu->setObjectName("sketch:parallel_conflict");
+            menu->setAttribute(Qt::WA_DeleteOnClose);
+            connect(this, &QObject::destroyed, menu, &QObject::deleteLater);
+            edit["remove"] = Json::array({id});
+            menu->addAction(tr("Replace Perpendicular with Parallel"), this,
+                            [this, edit, id, generation = m_doc->generation()] {
+                if (generation != m_doc->generation() || !m_conflicts.count(id))
+                    return;
+                if (apply(edit, tr("Replace Perpendicular with Parallel")))
+                    emit status(tr("Replaced Perpendicular with Parallel. Undo restores the previous constraint."));
+                rebuildOverlay();
+            });
+            menu->addAction(tr("Cancel"), menu, &QMenu::close);
+            const auto at = m_viewport->view()->mapToGlobal(m_cursor.toPoint() + QPoint(12, 12));
+            QTimer::singleShot(0, menu, [menu, at] { menu->popup(at); });
+        }
     }
     m_picks.clear();
     return true;
@@ -8059,7 +9515,11 @@ void SketchEditor::setTool(Tool tool)
     m_trimming = false;
     m_trimHits.clear();
     m_trimPath.clear();
+    m_paste.reset();
     m_tool = tool;
+    m_dimOptions = {};
+    m_hover = {};
+    m_pickGeometry.reset();
     m_clicks.clear();
     m_picks.clear();
     m_phaseDims = Json::array();
@@ -8105,15 +9565,31 @@ void SketchEditor::setTool(Tool tool)
         rebuildOverlay();
         return;
     }
+    if (tool == Tool::Dimension) {
+        const auto* s = shown();
+        std::vector<Hit> selected;
+        for (const auto& id : m_selection)
+            if (s && (s->point(id) || s->curve(id)))
+                selected.push_back({s->point(id) ? Kind::Point : Kind::Curve, id});
+        m_selection.clear();
+        m_magicPoint.clear();
+        m_magicDir = -1;
+        if (selected.size() <= 2)
+            for (const auto& hit : selected)
+                dimensionPick(hit, m_cursor);
+    }
     // A constraint tool applies straight away to a selection that fits.
     if (tool >= Tool::Coincident) {
         const sk::Sketch* s = shown();
         for (const std::string& id : m_selection)
             if (s && (s->point(id) || s->curve(id)))
                 m_picks.push_back({s->point(id) ? Kind::Point : Kind::Curve, id, 0, 0});
-        if (!m_picks.empty() && tryConstraint()) {
+        if (!m_picks.empty() && tryConstraint(true)) {
             m_selection.clear();
             m_tool = Tool::Select;
+        } else if (!m_picks.empty() && m_picks.size() < (tool == Tool::Symmetric ? 3u : 2u)) {
+            m_selection.clear();
+            emit status(tr("Pick the remaining items to constrain"));
         } else {
             m_picks.clear();
             emit status(tr("Pick the items to constrain"));
@@ -8124,6 +9600,8 @@ void SketchEditor::setTool(Tool tool)
 
 void SketchEditor::resetTool()
 {
+    m_dimOptions = {};
+    m_pickGeometry.reset();
     m_pierceSource = nullptr;
     clearTyped();
     m_phaseDims = Json::array();
@@ -8141,6 +9619,15 @@ void SketchEditor::resetTool()
 
 bool SketchEditor::backOut(bool selectionToo)
 {
+    if (m_dragging) {
+        m_dragging = m_pressed = m_dragGroup = false;
+        m_preview.reset();
+        m_dragProfiles.clear();
+        m_dragSnap.reset();
+        m_dragSnapped.clear();
+        rebuildOverlay();
+        return true;
+    }
     m_track.clear();       // (the tracking guides go, till the cursor wakes others)
     m_conflicts.clear();   // ... and what a refused edit showed red
     // A spline being clicked out: made, with the points it has (two or more); the tool stays.
@@ -8300,56 +9787,84 @@ void SketchEditor::deleteSelection()
 
 void SketchEditor::startDrag(const Hit& h, double u, double v)
 {
+    // A second press may arrive before the preceding edit has regenerated.
+    if (m_preview && !m_dragging)
+        setResult(m_doc->result(true));
     const sk::Sketch* s = m_solved.get();
     if (!s)
         return;
     m_dragStart.clear();
     m_dragRim.clear();
     m_dragProfiles.clear();
-    m_dragProfilesSlow = false;
-    if (h.kind == Kind::Curve)
-        if (const sk::Curve* c = s->curve(h.id); c && c->type == sk::CurveType::Circle) {
-            // Fusion: dragging a circle's rim sizes it (its centre stays), unless its size is set by
-            // a dimension; then, its centre free, it moves. (Moved by the rim, a circle held
-            // tangent to a line shrank to nothing as its centre followed the cursor.)
-            const sk::Point* ctr = s->point(c->center);
+    m_dragFillTimer->stop();
+    auto collect = [&](const sk::Curve& curve, std::set<std::string>& ids) {
+        for (const auto* id : {&curve.a, &curve.b, &curve.center, &curve.handle0, &curve.handle1, &curve.apex})
+            if (!id->empty())
+                ids.insert(*id);
+        ids.insert(curve.poles.begin(), curve.poles.end());
+    };
+
+    // A box can contain both a curve and its endpoints. Collect each handle
+    // once, including points outside a crossing box on a selected curve.
+    m_dragGroup = false;
+    if (m_selection.size() > 1) {
+        std::set<std::string> ids;
+        size_t members = 0;
+        for (const auto& id : m_selection) {
+            if (s->isBuiltin(id))
+                continue;
+            if (const auto* c = s->curve(id); c && !c->projected)
+                collect(*c, ids);
+            else if (const auto* t = textOf(id))
+                ids.insert(t->anchor);
+            else if (s->point(id) && m_data.contains("points") && m_data["points"].contains(id))
+                ids.insert(id);
+            else
+                continue;   // dimensions, constraints and read-only references
+            ++members;
+        }
+        if (members > 1 && (m_selection.count(h.id) || (h.kind == Kind::Point && ids.count(h.id)))) {
+            for (const auto& id : ids)
+                if (const auto* p = s->point(id))
+                    m_dragStart.push_back({id, {p->x, p->y}});
+            m_dragGroup = !m_dragStart.empty();
+        }
+    }
+
+    if (!m_dragGroup && h.kind == Kind::Curve) {
+        const auto* c = s->curve(h.id);
+        if (!c || c->projected)
+            return;
+        if (c->type == sk::CurveType::Circle) {
+            // A single unconstrained rim resizes the circle. In a group it
+            // is a grab handle for the same translation as every other member.
+            const auto* ctr = s->point(c->center);
             bool sized = false;
             for (const sk::Dimension& dm : s->dimensions)
                 sized = sized || (!dm.driven && dm.refs.size() == 1 && dm.refs[0] == c->id &&
                                   (dm.type == sk::DimensionType::Radius || dm.type == sk::DimensionType::Diameter));
             if (ctr && (!sized || ctr->fixed || !m_freePoints.count(c->center))) {
                 m_dragRim = c->id;
-                m_dragRimU = u;
-                m_dragRimV = v;
-                m_dragRimCentre = {c->center, {ctr->x, ctr->y}};   // (held where it is)
-                m_dragging = true;
-                m_dragU0 = u;
-                m_dragV0 = v;
-                m_dragSnap.reset();
-                m_dragSnapped.clear();
-                m_preview = std::make_shared<sk::Sketch>(*s);
-                return;
+                m_dragRimCentre = {c->center, {ctr->x, ctr->y}};
             }
         }
-    if (h.kind == Kind::Point) {
-        if (const sk::Point* p = s->point(h.id); p && !p->fixed)
+        if (m_dragRim.empty()) {
+            std::set<std::string> ids;
+            collect(*c, ids);
+            for (const auto& id : ids)
+                if (const auto* p = s->point(id); p && !p->fixed &&
+                    (c->type != sk::CurveType::Line || m_freePoints.count(id)))
+                    m_dragStart.push_back({id, {p->x, p->y}});
+        }
+    } else if (!m_dragGroup && h.kind == Kind::Point) {
+        if (const auto* p = s->point(h.id); p && !p->fixed)
             m_dragStart.push_back({h.id, {p->x, p->y}});
-    } else if (h.kind == Kind::Curve) {
-        const sk::Curve* c = s->curve(h.id);
-        std::set<std::string> ids;
-        for (const std::string* id : {&c->a, &c->b, &c->center, &c->handle0, &c->handle1, &c->apex})
-            if (!id->empty())
-                ids.insert(*id);
-        ids.insert(c->poles.begin(), c->poles.end());
-        for (const std::string& id : ids)
-            if (const sk::Point* p = s->point(id); p && !p->fixed)
-                m_dragStart.push_back({id, {p->x, p->y}});
-    }
-    if (h.kind == Kind::Text)
+    } else if (!m_dragGroup && h.kind == Kind::Text) {
         if (const auto* t = textOf(h.id))
-            if (const sk::Point* p = s->point(t->anchor); p && !p->fixed)
+            if (const auto* p = s->point(t->anchor); p && !p->fixed)
                 m_dragStart.push_back({t->anchor, {p->x, p->y}});
-    if (m_dragStart.empty())
+    }
+    if (m_dragStart.empty() && m_dragRim.empty())
         return;
     m_dragging = true;
     m_dragU0 = u;
@@ -8365,19 +9880,34 @@ void SketchEditor::updateDrag(double u, double v)
 {
     if (!m_dragging || !m_preview)
         return;
+    m_dragProfiles.clear();
+    if (m_display.profiles)
+        m_dragFillTimer->start(100);
     sk::SolveOptions o;
     o.analyze = false;
     o.maxIterations = 25;
+    if (m_dragGroup) {
+        o.translateTogether = true;
+        for (const auto& id : m_selection)
+            if (const auto* c = m_solved->curve(id); c &&
+                (c->type == sk::CurveType::Circle || c->type == sk::CurveType::Ellipse))
+                o.fixedRadii.push_back(id);
+    }
     if (!m_dragRim.empty()) {
-        m_dragRimU = u;
-        m_dragRimV = v;
-        // The centre held where it was (dragged to itself, the dearest to move): else each step,
-        // measured from where the last one left it, fed the next and the circle ran away.
-        if (const sk::Point* cp = m_preview->point(m_dragRimCentre.first); cp && !cp->fixed)
-            o.drag.push_back({m_dragRimCentre.first, m_dragRimCentre.second.first, m_dragRimCentre.second.second});
-        o.drag.push_back({m_dragRim, u, v});
-        sk::solve(*m_preview, o);
-        updateDragProfiles();
+        const auto& [id, center] = m_dragRimCentre;
+        const auto [cx, cy] = center;
+        const double travel = std::hypot(u - m_dragU0 - m_dragLastDu, v - m_dragV0 - m_dragLastDv);
+        m_dragLastDu = u - m_dragU0;
+        m_dragLastDv = v - m_dragV0;
+        // Preserve the small offset between the press and the actual rim.
+        const auto* circle = m_solved->curve(m_dragRim);
+        if (!circle)
+            return;
+        const double radius = std::max(1e-4, circle->radius + std::hypot(u - cx, v - cy) -
+                                               std::hypot(m_dragU0 - cx, m_dragV0 - cy));
+        o.drag.push_back({id, cx, cy});
+        o.drag.push_back({m_dragRim, cx + radius, cy});
+        m_dragSteps = sketchdrag::advance(*m_preview, o, travel) ? 1 : 0;
         rebuildOverlay();
         return;
     }
@@ -8385,6 +9915,25 @@ void SketchEditor::updateDrag(double u, double v)
     m_dragSnap.reset();
     m_dragSnapped.clear();
     const sk::Sketch* base = m_solved.get();
+    // Pulling the middle of an anchored line moves its free end twice as
+    // far. Preserve the grabbed location, capping leverage close to the pin.
+    double leverage = 1;
+    if (!m_dragGroup && base && m_pressHit.kind == Kind::Curve && m_dragStart.size() == 1) {
+        const auto* c = base->curve(m_pressHit.id);
+        if (c && c->type == sk::CurveType::Line) {
+            const auto& [id, at] = m_dragStart.front();
+            if (const auto* pivot = base->point(id == c->a ? c->b : c->a)) {
+                const double dx = at.first - pivot->x, dy = at.second - pivot->y;
+                const double length2 = dx*dx + dy*dy;
+                if (length2 > 1e-12) {
+                    const double grab = ((m_dragU0 - pivot->x)*dx + (m_dragV0 - pivot->y)*dy) / length2;
+                    leverage = 1 / std::clamp(grab, 1. / 3., 1.);
+                    du *= leverage;
+                    dv *= leverage;
+                }
+            }
+        }
+    }
     if (base && m_haveCursor && !snapSuppressed()) {   // (Alt: no snapping at all)
         // What the dragged points must not snap to: themselves, their curves, and the other
         // ends of those curves.
@@ -8401,10 +9950,14 @@ void SketchEditor::updateDrag(double u, double v)
                             ignore.insert(*f);
                 }
         if (m_dragStart.size() == 1) {
-            // One point: it goes where the cursor snaps (a point, a midpoint, a curve, the grid).
-            Snap sn = snapAt(m_cursor, ignore);
-            if (!sn.point.empty() || !sn.mid.empty() || !sn.curve.empty() || sn.grid) {
-                const auto& at = m_dragStart[0].second;
+            // Test the moving point, which can be well away from the press
+            // when dragging a dimensioned circle by its rim or a line by its middle.
+            const auto& at = m_dragStart[0].second;
+            QPointF pick = m_cursor;
+            if (m_pressHit.kind == Kind::Curve)
+                m_viewport->view()->toPixels(toWorld(at.first + du, at.second + dv), pick);
+            Snap sn = snapAt(pick, ignore);
+            if (!sn.point.empty() || !sn.mid.empty() || !sn.curve.empty() || sn.support.is_object() || sn.grid) {
                 du = sn.u - at.first;
                 dv = sn.v - at.second;
                 m_dragSnap = sn;
@@ -8434,6 +9987,11 @@ void SketchEditor::updateDrag(double u, double v)
                         m_dragSnapped = id;
                     }
                 }
+                if (const auto* vertex = supportVertex(x, y, best)) {
+                    best = std::hypot(vertex->hit.u - x, vertex->hit.v - y);
+                    m_dragSnap = vertexSnap(*vertex);
+                    m_dragSnapped = id;
+                }
                 for (const sk::Curve& c : base->curves) {
                     if (c.type != sk::CurveType::Line || ignore.count(c.id) || base->isBuiltin(c.id))
                         continue;
@@ -8453,6 +10011,52 @@ void SketchEditor::updateDrag(double u, double v)
                     }
                 }
             }
+            // Arc centres and ends can also land on a curve or support edge.
+            // Keep the point and midpoint priorities used for other curves.
+            const auto* arc = !m_dragGroup && m_pressHit.kind == Kind::Curve ? base->curve(m_pressHit.id) : nullptr;
+            if (!m_dragSnap && arc && arc->type == sk::CurveType::Arc) {
+                double closest = kSnapOnCurvePx * pixelSize(m_cursor);
+                for (const auto* id : {&arc->center, &arc->a, &arc->b}) {
+                    if (!dragged.count(*id))
+                        continue;
+                    const auto* at = base->point(*id);
+                    QPointF pick;
+                    if (!at || !m_viewport->view()->toPixels(toWorld(at->x+du, at->y+dv), pick))
+                        continue;
+                    const Snap sn = snapAt(pick, ignore);
+                    if (sn.point.empty() && sn.mid.empty() && sn.curve.empty() && !sn.support.is_object())
+                        continue;
+                    const double distance = std::hypot(at->x+du-sn.u, at->y+dv-sn.v);
+                    if (distance + 1e-9 < closest) {
+                        closest = distance;
+                        m_dragSnap = sn;
+                        m_dragSnapped = *id;
+                    }
+                }
+            }
+            // When the grabbed rim itself lands on a point or runs up
+            // against a curve, move the arc only by the remaining radial gap.
+            if (!m_dragSnap && arc && arc->type == sk::CurveType::Arc && dragged.count(arc->center)) {
+                const auto shape = sk::arcShape(*base, *arc);
+                const double cx = shape.cx + du, cy = shape.cy + dv;
+                const double rimReach = kSnapPx * pixelSize(m_cursor);
+                Snap sn = snapAt(m_cursor, ignore);
+                const auto* target = base->curve(sn.curve.empty() ? sn.mid : sn.curve);
+                if (target && tangentContact(*base, *target, cx, cy, rimReach, sn.u, sn.v)) {
+                    sn = Snap{sn.u, sn.v};
+                    sn.infer = "tangent";
+                    sn.inferRef = target->id;
+                    sn.label = QStringLiteral("T");
+                }
+                const double dx = sn.u - cx, dy = sn.v - cy, dist = std::hypot(dx, dy);
+                if ((!sn.point.empty() || sn.infer == "tangent") && dist > 1e-9 &&
+                    std::abs(dist - shape.r) < rimReach && angleIn(std::atan2(dy, dx), shape.start, shape.end)) {
+                    du += dx * (dist - shape.r) / dist;
+                    dv += dy * (dist - shape.r) / dist;
+                    m_dragSnap = sn;
+                    m_dragSnapped = arc->id;
+                }
+            }
             if (m_dragSnap)
                 for (const auto& [id, at] : m_dragStart)
                     if (id == m_dragSnapped) {
@@ -8461,86 +10065,66 @@ void SketchEditor::updateDrag(double u, double v)
                     }
         }
     }
-    // SolidCraft's hold and step: a long move goes in steps of at most a quarter of the smallest size the
-    // sketch's dimensions hold (at most 16 a frame), each solved from the last, so the drag stays on its
-    // branch; a step that would shrink a curve to nothing or throw points far away isn't taken (the drag
-    // stops short there).
-    double smallest = 1e300, extent = 0;
+    // Subdivide sparse pointer events near small dimensions and tangencies.
+    double smallest = 1e300;
     for (const sk::Dimension& dm : m_preview->dimensions)
         if (!dm.driven && dm.type != sk::DimensionType::Angle && dm.type != sk::DimensionType::Rho && std::abs(dm.value) > 1e-9)
             smallest = std::min(smallest, std::abs(dm.value));
-    for (const sk::Point& p : m_preview->points)
-        extent = std::max(extent, std::hypot(p.x, p.y));
+    for (const auto& relation : m_preview->constraints)
+        if (relation.type == sk::ConstraintType::Tangent)
+            for (const auto& ref : relation.refs)
+                if (const auto* c = m_preview->curve(ref); c && c->type == sk::CurveType::Line) {
+                    const auto *a = m_preview->point(c->a), *b = m_preview->point(c->b);
+                    if (a && b)
+                        smallest = std::min(smallest, std::hypot(b->x-a->x, b->y-a->y));
+                }
     const double stepLen = std::max(0.25 * smallest, 1e-3);
     const double far = std::hypot(du - m_dragLastDu, dv - m_dragLastDv);
     const int n = smallest < 1e299 ? std::clamp(int(std::ceil(far / stepLen)), 1, 16) : 1;
-    auto sizeOf = [](const sk::Sketch& s, const sk::Curve& c) {
-        try {
-            if (c.type == sk::CurveType::Line) {
-                const sk::Point *a = s.point(c.a), *b = s.point(c.b);
-                return a && b ? std::hypot(b->x - a->x, b->y - a->y) : -1.0;
-            }
-            if (c.type == sk::CurveType::Circle)
-                return c.radius;
-            if (c.type == sk::CurveType::Arc)
-                return sk::arcShape(s, c).r;
-        } catch (const std::exception&) {
-        }
-        return -1.0;
-    };
     m_dragSteps = 0;
+    double startU = m_dragLastDu, startV = m_dragLastDv;
+    // After a blocked pull, resume from the actual handle. Interpolating
+    // through the forbidden region again can trap the handle at the limit.
+    if (m_dragGroup || m_dragStart.size() == 1) {
+        const auto& [id, at] = m_dragStart.front();
+        if (const auto* p = m_preview->point(id)) {
+            startU = p->x - at.first;
+            startV = p->y - at.second;
+        }
+    }
     for (int k = 1; k <= n; ++k) {
         const double t = double(k) / n;
-        const double su = m_dragLastDu + (du - m_dragLastDu) * t, sv = m_dragLastDv + (dv - m_dragLastDv) * t;
-        sk::Sketch trial = *m_preview;
+        const double su = startU + (du - startU) * t, sv = startV + (dv - startV) * t;
         sk::SolveOptions so = o;
         for (const auto& [id, at] : m_dragStart)
             so.drag.push_back({id, at.first + su, at.second + sv});
-        sk::solve(trial, so);
-        bool bad = false;
-        for (const sk::Curve& c : trial.curves)
-            if (const sk::Curve* was = m_preview->curve(c.id); was && !trial.isBuiltin(c.id))
-                bad = bad || (sizeOf(*m_preview, *was) > 1e-3 && sizeOf(trial, c) >= 0 && sizeOf(trial, c) < 1e-4);
-        for (const sk::Point& p : trial.points)
-            if (const sk::Point* q = m_preview->point(p.id))
-                bad = bad || std::hypot(p.x - q->x, p.y - q->y) > 1000 * (extent + 1);
-        if (bad)
-            break;   // (it stays where the last step left it)
-        *m_preview = std::move(trial);
-        m_dragLastDu = su;
-        m_dragLastDv = sv;
+        if (!sketchdrag::advance(*m_preview, std::move(so), far / n / leverage, leverage))
+            break;
         ++m_dragSteps;
     }
-    updateDragProfiles();
+    // Consume the input even at a constraint limit. Repeated mouse events
+    // must not build up more movement while the pointer stands still.
+    m_dragLastDu = du;
+    m_dragLastDv = dv;
     // Held off it by its constraints (it can't reach that grid point, point or curve): no snap
     // mark, and nothing joined on release.
-    if (m_dragSnap)
-        if (const sk::Point* p = m_preview->point(m_dragSnapped);
-            !p || std::hypot(p->x - m_dragSnap->u, p->y - m_dragSnap->v) > 0.5 * pixelSize(m_cursor)) {
+    if (m_dragSnap) {
+        const auto& snap = *m_dragSnap;
+        double error = 1e300;
+        if (const auto* p = m_preview->point(m_dragSnapped)) {
+            error = std::hypot(p->x - snap.u, p->y - snap.v);
+        } else if (const auto* arc = m_preview->curve(m_dragSnapped)) {
+            const auto shape = sk::arcShape(*m_preview, *arc);
+            const double dx = snap.u - shape.cx, dy = snap.v - shape.cy;
+            if (angleIn(std::atan2(dy, dx), shape.start, shape.end))
+                error = std::abs(std::hypot(dx, dy) - shape.r);
+        }
+        if (error > 0.5 * pixelSize(m_cursor)) {
             m_dragSnap.reset();
             m_dragSnapped.clear();
         }
-    rebuildOverlay();
-}
-
-void SketchEditor::updateDragProfiles()
-{
-    // The dragged sketch's regions, so its fill goes with it (as Fusion's). A sketch too big to
-    // find them as fast as the mouse moves keeps the ones it had.
-    if (m_dragProfilesSlow || !m_preview || !m_result || !m_result->finalState)
-        return;
-    auto g = m_result->finalState->sketches.find(m_featureId);
-    if (g == m_result->finalState->sketches.end() || !g->second)
-        return;
-    QElapsedTimer t;
-    t.start();
-    try {
-        m_dragProfiles = cc::doc::sketchProfiles(*m_preview, g->second->frame);
-    } catch (const std::exception&) {
-        m_dragProfiles.clear();
     }
-    if (t.elapsed() > 40)
-        m_dragProfilesSlow = true;
+    rebuildOverlay();
 }
 
 void SketchEditor::endDrag()
@@ -8550,58 +10134,97 @@ void SketchEditor::endDrag()
     m_dragging = false;
     if (!m_preview)
         return;
-    // Commit: the dragged points to where the preview put them (the solve from there is quick
-    // and gives the same answer).
-    Json drag = Json::array();
-    for (const auto& [id, at] : m_dragStart) {
-        (void)at;
-        if (const sk::Point* p = m_preview->point(id))
-            drag.push_back({{"point", id}, {"to", Json::array({p->x, p->y})}});
+    if (m_dragGroup) {
+        m_dragGroup = false;
+        const auto& [id, at] = m_dragStart.front();
+        const auto* p = m_preview->point(id);
+        if (!p || std::hypot(p->x - at.first, p->y - at.second) < 1e-7) {
+            m_preview.reset();
+            m_dragProfiles.clear();
+            m_dragSnap.reset();
+            m_dragSnapped.clear();
+            if (std::hypot(m_dragLastDu, m_dragLastDv) > 1e-6)
+                emit status(tr("Constraints prevent moving this selection together"));
+            rebuildOverlay();
+            return;
+        }
     }
-    if (!m_dragRim.empty())
-        drag.push_back({{"curve", std::exchange(m_dragRim, std::string())}, {"to", Json::array({m_dragRimU, m_dragRimV})}});
+    Json args = sketchdrag::edit(m_data, *m_preview);
+    m_dragRim.clear();
     m_dragProfiles.clear();
-    Json args = {{"drag", drag}};
-    // Values placed at absolute spots before (older sketches): from now on relative to what
-    // they measure, where the drag left them (they followed it).
+    // Keep the displayed diameter positions in the file's usual relative
+    // coordinates. Convert older absolute positions to relative ones too.
     Json patch = Json::object();
     if (m_solved)
         for (const Json& dd : m_data.value("dimensions", Json::array())) {
-            if (dd.contains("off") || !dd.contains("at") || !dd["at"].is_array() || dd["at"].size() != 2)
+            const bool relative = dd.contains("off") && dd["off"].is_array() && dd["off"].size() == 2;
+            if (relative ? !dd.value("doubled", false)
+                         : !dd.contains("at") || !dd["at"].is_array() || dd["at"].size() != 2)
                 continue;
             const std::string id = dd.value("id", "");
-            for (const sk::Dimension& d : m_solved->dimensions) {
+            for (const sk::Dimension& d : m_preview->dimensions) {
                 DimFrame f;
-                if (d.id == id && dimensionFrame(*m_solved, d, f))
-                    patch[id] = {{"off", f.offset(dd["at"][0].get<double>(), dd["at"][1].get<double>())},
-                                 {"at", nullptr}};
+                if (d.id != id || !dimensionFrame(*m_preview, d, f))
+                    continue;
+                double u, v;
+                dimensionAnchor(*m_preview, d, u, v);
+                const Json off = f.offset(u, v);
+                if (!relative || std::hypot(off[0].get<double>() - dd["off"][0].get<double>(),
+                                            off[1].get<double>() - dd["off"][1].get<double>()) > 1e-8)
+                    patch[id] = {{"off", off}, {"at", nullptr}};
+                break;
             }
         }
     if (!patch.empty())
-        args["patch"] = patch;
+        args["patch"].update(patch);
     // Dropped on a point, a midpoint or a curve: joined to it (as Fusion), if the sketch takes it.
     const std::optional<Snap> snap = std::exchange(m_dragSnap, std::nullopt);
     const std::string who = std::exchange(m_dragSnapped, std::string());
     // (Inferred: one the sketch can't take is dropped, and the drag still lands.)
-    Json cons;
+    Json add = Json::object(), cons = Json::array();
+    int tmp = 0;
     if (snap && !who.empty()) {
-        if (!snap->point.empty())
-            cons = {{"type", "coincident"}, {"refs", Json::array({who, snap->point})}, {"infer", true}};
-        else if (!snap->mid.empty())
-            cons = {{"type", "midpoint"}, {"refs", Json::array({who, snap->mid})}, {"infer", true}};
-        else if (!snap->curve.empty())
-            cons = {{"type", "coincident"}, {"refs", Json::array({who, snap->curve})}, {"infer", true}};
+        if (snap->infer == "tangent")
+            cons.push_back(inferred({{"type", "tangent"}, {"refs", Json::array({who, snap->inferRef})}}));
+        else if (m_preview->curve(who))
+            cons.push_back(inferred({{"type", "coincident"}, {"refs", Json::array({snap->point, who})}}));
+        else
+            constrainSnap(*snap, who, add, tmp, cons);
     }
     bool ok = false;
-    if (!cons.is_null()) {
+    if (!cons.empty()) {
         Json withCons = args;
-        withCons["add"] = {{"constraints", Json::array({cons})}};
-        if (snap && !snap->curve2.empty() && snap->point.empty())
-            withCons["add"]["constraints"].push_back(
-                {{"type", "coincident"}, {"refs", Json::array({who, snap->curve2})}, {"infer", true}});
-        ok = apply(withCons, tr("Drag"));
+        add["constraints"] = std::move(cons);
+        withCons["add"] = std::move(add);
+        // A snap target might itself have moved during the drag. Only keep
+        // the inference if it already holds on the geometry being released.
+        sk::Sketch check = *m_preview;
+        for (const auto& c : withCons["add"]["constraints"]) {
+            sk::Constraint extra;
+            extra.id = "drag-snap-" + std::to_string(check.constraints.size());
+            // A new support projection is materialised by sketch.edit.
+            // Its fixed landing was checked against the displayed point above.
+            if (snap->support.is_object())
+                continue;
+            extra.type = c["type"] == "tangent" ? sk::ConstraintType::Tangent :
+                         c["type"] == "midpoint" ? sk::ConstraintType::Midpoint :
+                         c["type"] == "horizontal" ? sk::ConstraintType::Horizontal :
+                         c["type"] == "vertical" ? sk::ConstraintType::Vertical : sk::ConstraintType::Coincident;
+            extra.refs = c["refs"].get<std::vector<std::string>>();
+            check.constraints.push_back(std::move(extra));
+        }
+        sk::SolveOptions options;
+        options.analyze = false;
+        options.continuation = true;
+        const auto result = sk::solve(check, options);
+        bool holds = result.ok && result.moved < 1e-6;
+        for (const auto& c : check.curves)
+            if (const auto* was = m_preview->curve(c.id); was && std::abs(c.radius - was->radius) > 1e-6)
+                holds = false;
+        if (holds)
+            ok = apply(withCons, tr("Drag"));
     }
-    if (!ok && !apply(args, tr("Drag")))
+    if (!ok && (args.empty() || !apply(args, tr("Drag"))))
         m_preview.reset();
     rebuildOverlay();
 }

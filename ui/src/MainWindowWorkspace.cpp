@@ -56,7 +56,7 @@ protected:
             const auto r = bounds.translated(-geometry().topLeft());
             p.setBrush(id == mode ? accent : palette().window().color());
             p.setPen(QPen(accent, id == mode ? 3 : 1)); p.drawRoundedRect(r, 5, 5);
-            p.setPen(id == mode ? Qt::white : palette().windowText().color());
+            p.setPen(id == mode ? theme::inkOn(accent) : palette().windowText().color());
             const QString label = id == "tabs" ? tr("Join tabs") : id == "left" ? tr("Split left") :
                 id == "right" ? tr("Split right") : id == "top" ? tr("Split above") : tr("Split below");
             p.drawText(r, Qt::AlignCenter, label);

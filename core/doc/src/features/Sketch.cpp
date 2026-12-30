@@ -19,6 +19,7 @@
 
 #include <BRepClass_FaceClassifier.hxx>
 #include <BRepAlgoAPI_Splitter.hxx>
+#include <BOPAlgo_BuilderFace.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
@@ -220,7 +221,32 @@ TopoDS_Edge makeEdge(const cc::sketch::Sketch& sk, const cc::sketch::Curve& c, c
     return {};
 }
 
-// Rebuilds a split region without INTERNAL edges/wires (dangling curves inside a region).
+// A splitter can walk a dangling line twice in the *outer* wire, including
+// a bridge from the perimeter to a hole. Sweeping such a wire creates a
+// zero-thickness wall. Only edges separating two distinct cells bound a
+// planar region. Keep the splitter edges themselves for persistent naming.
+TopoDS_Face rebuildBoundary(const TopoDS_Face& f, const TopTools_IndexedDataMapOfShapeListOfShape& edgeFaces,
+                            double area)
+{
+    TopTools_ListOfShape boundary;
+    for (TopExp_Explorer ex(f, TopAbs_EDGE); ex.More(); ex.Next())
+        if (edgeFaces.FindFromKey(ex.Current()).Extent() >= 2)
+            boundary.Append(ex.Current());
+    BOPAlgo_BuilderFace builder;
+    builder.SetFace(f);
+    builder.SetShapes(boundary);
+    builder.SetAvoidInternalShapes(true);
+    builder.Perform();
+    if (builder.HasErrors() || builder.Areas().Extent() != 1)
+        throw FeatureError("couldn't close the sketch boundary after removing dangling curves");
+    const TopoDS_Face result = TopoDS::Face(builder.Areas().First());
+    GProp_GProps props;
+    BRepGProp::SurfaceProperties(result, props);
+    if (std::abs(props.Mass() - area) > std::max(1e-8, 1e-8 * area))
+        throw FeatureError("removing a dangling sketch curve changed the region's area");
+    return result;
+}
+
 TopoDS_Face cleanFace(const TopoDS_Face& f, const gp_Pln& pln)
 {
     const TopoDS_Wire outer = cc::kernel::outerWire(f);
@@ -385,8 +411,9 @@ std::vector<Profile> findProfiles(const std::vector<TopoDS_Edge>& edges, const s
 
     // Region adjacency through shared edges; breadth-first depth from the outside.
     TopTools_IndexedDataMapOfShapeListOfShape edgeFaces;
-    TopExp::MapShapesAndAncestors(result, TopAbs_EDGE, TopAbs_FACE, edgeFaces);
+    TopExp::MapShapesAndUniqueAncestors(result, TopAbs_EDGE, TopAbs_FACE, edgeFaces);
     std::vector<std::vector<size_t>> adj(faces.size());
+    std::vector<bool> hasSlit(faces.size(), false);
     for (int i = 1; i <= edgeFaces.Extent(); ++i) {
         std::vector<size_t> touching;
         for (const TopoDS_Shape& s : edgeFaces.FindFromIndex(i)) {
@@ -394,6 +421,8 @@ std::vector<Profile> findProfiles(const std::vector<TopoDS_Edge>& edges, const s
             if (idx > 0 && std::find(touching.begin(), touching.end(), size_t(idx - 1)) == touching.end())
                 touching.push_back(size_t(idx - 1));
         }
+        if (touching.size() == 1)
+            hasSlit[touching.front()] = true;
         for (size_t a : touching)
             for (size_t b : touching)
                 if (a != b)
@@ -467,7 +496,8 @@ std::vector<Profile> findProfiles(const std::vector<TopoDS_Edge>& edges, const s
         if (i == outside)
             continue;
         Profile p;
-        p.face = joinSplitPieces(cleanFace(faces[i], pln), *tags);
+        const TopoDS_Face region = hasSlit[i] ? rebuildBoundary(faces[i], edgeFaces, areas[i]) : cleanFace(faces[i], pln);
+        p.face = joinSplitPieces(region, *tags);
         p.area = areas[i];
         p.depth = depth[i] < 0 || depth[i] == std::numeric_limits<int>::max() ? 0 : depth[i];
         p.legacyDepth = legacy[i] < 0 ? 0 : legacy[i];
@@ -478,37 +508,19 @@ std::vector<Profile> findProfiles(const std::vector<TopoDS_Edge>& edges, const s
     return profiles;
 }
 
-// The profiles, with midlines (centerlines) closing what's open: a half section closed by the axis it turns about is a
-// profile, as a revolve wants. A midline never splits a region the other curves close (one drawn as a line of symmetry through
-// a shape leaves it whole), so it only adds the regions it closes that weren't there without it.
+// Midlines participate in the same planar split as ordinary edges. Keep them
+// in the construction list for display and axis picks, outside the sweep path.
 std::vector<Profile> findProfilesWithMidlines(const std::vector<TopoDS_Edge>& edges, const std::vector<std::string>& curveIds,
                                               const std::vector<TopoDS_Edge>& midlines, const std::vector<std::string>& midlineIds,
                                               const gp_Ax3& frame)
 {
-    std::vector<Profile> profiles = findProfiles(edges, curveIds, frame);
     if (midlines.empty() || edges.empty())
-        return profiles;
+        return findProfiles(edges, curveIds, frame);
     std::vector<TopoDS_Edge> all = edges;
     std::vector<std::string> ids = curveIds;
     all.insert(all.end(), midlines.begin(), midlines.end());
     ids.insert(ids.end(), midlineIds.begin(), midlineIds.end());
-    std::vector<Profile> closed;
-    try {
-        closed = findProfiles(all, ids, frame);
-    } catch (const FeatureError&) {
-        return profiles;
-    }
-    const gp_Pln pln(frame);
-    const size_t without = profiles.size();
-    for (Profile& p : closed) {
-        const gp_Pnt at = ElSLib::Value(p.sample.X(), p.sample.Y(), pln);
-        bool inside = false;
-        for (size_t i = 0; i < without && !inside; ++i)
-            inside = BRepClass_FaceClassifier(profiles[i].face, at, 1e-7).State() == TopAbs_IN;
-        if (!inside)
-            profiles.push_back(std::move(p));
-    }
-    return profiles;
+    return findProfiles(all, ids, frame);
 }
 
 // Sketch text: glyph faces (profiles) and their outlines for drawing. The font comes from the

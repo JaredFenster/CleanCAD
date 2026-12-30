@@ -35,6 +35,10 @@ struct FaceThread {
     bool rightHanded = true, internal = false;
 };
 
+// Drawn after model highlights, with only the nearest surface visible. Feature tools
+// follow the current theme even when the dialog stays open during a theme change.
+enum class SceneOverlay { None, Highlight, Cut };
+
 struct SceneObject {
     std::string id;                                     // a body id, or anything unique
     std::shared_ptr<const cc::kernel::MeshData> mesh;   // shared between instances of the same part
@@ -47,11 +51,7 @@ struct SceneObject {
     bool visible = true;
     bool pickable = true;                               // false: drawn only (a feature's preview)
     bool occludes = false;                              // not pickable, but what's behind it can't be picked (a section's cap)
-    // A feature preview: nearest visible surface only, after model highlights.
-    bool onTop = false;
-    // Optional, faint single-coverage wash where an onTop preview is hidden by the model.
-    // Uses the same GPU mesh and transform; never CPU overlays or another tessellation.
-    float hiddenOpacity = 0.f;
+    SceneOverlay overlay = SceneOverlay::None;
     // Drawn in its place by another object (a feature's preview of it), this one unseen but still picked: its hovered and
     // selected faces and edges are drawn on that one's, which have the shape seen (and its own triangles, so nothing fights
     // over the same place). Per mesh face / edge: that object's mesh faces / edges it became (empty: gone).
@@ -122,6 +122,7 @@ public:
     // Moves objects without touching their meshes (assemblies, animation): no re-tessellation,
     // no GPU upload but the transforms.
     void setTransform(size_t index, const QMatrix4x4& transform);
+    void stretchTool(size_t index, const QMatrix4x4& transform, bool removal);
     // Swaps an object's mesh for another of the same shape (a finer one for close-ups). Not a content change: the view's
     // batches keep the mesh the object came with (baseMesh) and draw a swapped one on its own.
     void setMesh(size_t index, std::shared_ptr<const cc::kernel::MeshData> mesh);

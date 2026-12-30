@@ -72,6 +72,7 @@ try:
     line0 = kinds(s, "line")[0]
     if arcs:
         arc = arcs[-1]
+        checks["Construction off makes a normal Ctrl arc"] = not arc.get("construction", False)
         tangent = [k for k in s._data().get("constraints", []) if k["type"] == "tangent" and arc["id"] in k["refs"]]
         checks["... tangent to the line before"] = any(line0["id"] in k["refs"] for k in tangent)
         checks["... starting at the line's end"] = line0["p1"] in (arc["start"], arc["end"]) or any(
@@ -89,7 +90,9 @@ try:
             k["type"] == "coincident" and set(k["refs"]) & ends and set(k["refs"]) & {new["p0"], new["p1"]}
             for k in s._data().get("constraints", []))
         checks["... joined to the arc's end"] = joined
-    # A second arc with Ctrl, onto the existing point: it snaps (Ctrl isn't snapping off).
+    # Change the linetype mid-chain. The toggle, not the previous segment,
+    # determines whether the tangent arc participates in the profile.
+    cc.app.command("construction")
     narcs = len(kinds(s, "arc"))
     st = move(60 + 0.4, 30 + 0.3, "ctrl")
     checks["Ctrl: the arc's end snaps to an existing point"] = (st.get("snap") or {}).get("point") == str(P) and st.get("arc_mode")
@@ -97,11 +100,13 @@ try:
     arcs = kinds(s, "arc")
     checks["... a second tangent arc, ending on that point"] = len(arcs) == narcs + 1 and str(P) in (arcs[-1]["start"], arcs[-1]["end"]) \
         if len(arcs) == narcs + 1 else False
+    checks["Ctrl arc from a normal line respects Construction"] = len(arcs) == narcs + 1 and arcs[-1].get("construction", False)
+    checks["switching on leaves the preceding line normal"] = not kinds(s, "line")[-1].get("construction", False)
     # Alt: snapping off (the arc's modifier isn't).
     st = move(75, 10, "alt")
     checks["Alt: snapping off, no arc"] = st.get("suppressed") is True and st.get("arc_mode") is False
     cc.app.key("Escape")
-    # The drag off the chain's end still makes one.
+    # The drag off a construction line's end creates a construction arc too.
     click(-40, -20)
     click(-20, -20)
     narcs = len(kinds(s, "arc"))
@@ -112,8 +117,28 @@ try:
         cc.app.wait(20)
     cc.app.mouse("release", far[0], far[1])
     cc.app.wait(150)
-    checks["a drag off the chain's end: a tangent arc"] = len(kinds(s, "arc")) == narcs + 1
+    arcs = kinds(s, "arc")
+    checks["a drag off the chain's end: a tangent arc"] = len(arcs) == narcs + 1
+    checks["construction line and dragged arc"] = kinds(s, "line")[-1].get("construction", False) and arcs[-1].get("construction", False)
+    click(-10, 10)
+    click(0, 20, "ctrl")
+    arcs = kinds(s, "arc")
+    checks["construction line and Ctrl arc"] = (len(arcs) == narcs + 2 and
+        kinds(s, "line")[-1].get("construction", False) and arcs[-1].get("construction", False))
+    click(15, 20)
+    cc.app.command("construction")
+    click(25, 30, "ctrl")
+    arcs = kinds(s, "arc")
+    checks["toggle off mid-chain makes a normal Ctrl arc"] = (len(arcs) == narcs + 3 and
+        kinds(s, "line")[-1].get("construction", False) and not arcs[-1].get("construction", False))
     cc.app.key("Escape")
+    cc.app.key("Escape")
+    cc.app.sketch_tool("tangent_arc")
+    cc.app.command("construction")
+    click(-40, -20)
+    click(-50, -10)
+    arcs = kinds(s, "arc")
+    checks["standalone Tangent Arc respects Construction"] = len(arcs) == narcs + 4 and arcs[-1].get("construction", False)
     cc.app.key("Escape")
     checks["the sketch solves"] = s.status()["solved"]
     info["status"] = s.status()

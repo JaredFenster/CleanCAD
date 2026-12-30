@@ -34,6 +34,7 @@ add_library(cc_ui
   src/DrawingPanel.cpp
   src/Ribbon.cpp
   src/SketchEditor.cpp
+  src/SketchClipboard.cpp
   src/SketchEditorInput.cpp
   src/SketchEditorMeasure.cpp
   src/FeatureDialog.cpp

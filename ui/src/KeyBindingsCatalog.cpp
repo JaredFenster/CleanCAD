@@ -8,6 +8,9 @@
 namespace cc::ui {
 void KeyBindings::seedBuiltins()
 {
+    // Register these before the first pending move, including on a fresh workstation.
+    seedControl("window/capture_position", "Capture Position", "position:revert", "Revert", "button", {});
+    seedControl("window/capture_position", "Capture Position", "position:capture", "Capture Position", "button", {});
     seedControl("dialog/screenshot", "Screenshot", "screenshot:background", "Background", "choice", {"Pure white", "Pure black", "Current background"});
     seedControl("dialog/screenshot", "Screenshot", "screenshot:views", "Capture", "choice", {"Active view", "All views"});
     seedControl("dialog/screenshot", "Screenshot", "screenshot:grid", "Include visible grid", "check", {});

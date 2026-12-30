@@ -171,7 +171,7 @@ std::string pressPullRoute(const cc::doc::ModelState& model, const cc::doc::Defi
 
 // The drag rules every dialog's handles share (SolidCraft's): a dragged length goes in round steps that follow the zoom,
 // 1, 2 or 5 x 10^n near a fortieth of the view's half height (mm, at the camera's target); Alt or Ctrl held drags it freely
-// (no steps, no face stops). An angle handle (a taper's) goes in whole degrees, tenths when free.
+// (no steps, no face stops).
 double dragStep(double halfHeight);
 bool freeDrag(Qt::KeyboardModifiers modifiers);
 // A dragged value as it's put in its field: as many decimals as the step needs (free: hundredths), no trailing zeros, the unit.
@@ -223,6 +223,8 @@ public:
         return QStringLiteral("tool:") + QString::fromStdString(m_spec.type).replace('_', '-');
     }
     void cancelPress() override { m_pressed = false; }
+    bool canBoxSelect() override;
+    void selectBox(const cc::render::SelectionBox& box) override;
     bool eventFilter(QObject* o, QEvent* e) override;
     // Select Other's row chosen: into the active field, as a click on it would put it. False: the field doesn't take it.
     bool pickHit(const cc::render::PickHit& hit);
@@ -231,7 +233,7 @@ public:
     void ok();
     void cancel();
     void modelChanged() { schedulePreview(); }   // a new regeneration of the model
-    void previewNow();                           // the pending preview, at once (scripts)
+    void previewNow(bool sceneReset);                           // the pending preview, at once (scripts)
     // For scripts (cc.app.ui_state()["feature_dialog"]): the handles' state (dragging, the face stop it rests on, the
     // stops it has, the drag step), Extrude's automatic choices (the latched operation and its side, the direction
     // chosen by hand or not, a default profile taken), the note under the form.
@@ -275,6 +277,7 @@ private:
     cc::doc::Json data() const;
     Field* activeSelect();
     void pickAt(QPointF logical, bool add);
+    void advanceSelection(Field* f);
 public:
     // Features clicked on the timeline: into a Features field, if there's one to take them. True: taken. (selecting: the type switches to Features for them.)
     bool timelinePicked(const std::vector<std::string>& ids, bool switchToFeatures = false);
@@ -501,6 +504,8 @@ private:
     std::optional<double> m_lastArrowDist;   // the last value the arrow could show (kept while one is mistyped)   // an Up To arrow held, not yet moved (a distance once it is)
     int m_arrowHover = 0;             // the arrow under the mouse: 1, 2 or none
     int m_dragSide = 1;
+    std::optional<std::pair<QVector3D, QVector3D>> m_dragFrame;
+    QTimer* m_dragPreviewTimer = nullptr;
     QLineEdit* m_valueBox2 = nullptr; // side 2's distance
     double m_dragGrab = 0;
     // Extrude's arrow stops at faces (SolidCraft's): while it's dragged, a flat face parallel to the profiles, over their
@@ -514,17 +519,6 @@ private:
     std::vector<FaceStop> m_stops;
     int m_stopAt = -1;            // the stop the drag rests on, or -1
     QString m_dragStartText;      // the dragged field's value before the drag (Esc puts it back)
-    // The taper handle (drag side 3): where it's drawn from (placed coordinates), its line and lean, where it is on screen.
-    QVector3D m_taperFoot, m_taperSpan, m_taperLean;
-    QPointF m_taperAt;
-    bool m_taperShown = false;
-    double taperAngle(QPointF logical) const;   // degrees, where the mouse puts the handle
-    // How far the taper handle may go (degrees, least and most) for these profiles extruded `height` (SolidCraft's): in, until
-    // the sides would meet across the profile (its inradius); out, until they'd close its smallest hole. A typed angle isn't
-    // limited. The radii are worked out once for a set of profiles.
-    std::pair<double, double> taperLimits(double height) const;
-    mutable std::string m_radiiKey;
-    mutable std::pair<double, double> m_radii{0, 0};
     bool abortDrag();             // Esc in a drag: the value as it was, the drag over (false: no drag)
     double halfViewHeight() const;   // mm, at the camera's target (what the drag steps follow)
     double m_previewDist = 0;     // the extrude distance (one side) the shown preview was built with

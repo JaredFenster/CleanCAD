@@ -42,7 +42,7 @@ public:
         const QColor base = m_bar->agentColor();
         gradient.setColorAt(0, base);
         gradient.setColorAt(.28, base);
-        gradient.setColorAt(.5, theme::dark() ? QColor("#f2ddff") : QColor("#af70df"));
+        gradient.setColorAt(.5, theme::pal().agentHighlight);
         gradient.setColorAt(.72, base);
         gradient.setColorAt(1, base);
         painter->save();
@@ -91,7 +91,7 @@ void AgentTabBar::setAgentActive(int index, bool active)
 
 QColor AgentTabBar::agentColor() const
 {
-    return theme::dark() ? QColor("#bf9af3") : QColor("#753bae");
+    return theme::pal().agent;
 }
 
 double AgentTabBar::phase() const

@@ -1,4 +1,5 @@
 #include "cc/render/Scene.h"
+#include "cc/render/Overlay.h"
 
 #include <BRepAdaptor_Curve.hxx>
 #include <BRep_Tool.hxx>
@@ -79,6 +80,9 @@ bool triangleTouches(const QRectF& r, const Pt& a, const Pt& b, const Pt& c)
         return true;
     if (segmentTouches(r, a, b) || segmentTouches(r, b, c) || segmentTouches(r, c, a))
         return true;
+    // A projected edge-on (or repeated-vertex) triangle has no interior.
+    if ((b.x - a.x) * (c.y - a.y) == (b.y - a.y) * (c.x - a.x))
+        return false;
     // The rectangle entirely inside the triangle.
     return pointInTriangle(float(r.center().x()), float(r.center().y()), a, b, c);
 }
@@ -97,6 +101,21 @@ bool rayTouchesBox(const Aabb& box, const Vec3& o, const Vec3& d, float grow)
 }
 
 } // namespace
+
+bool SelectionBox::segment(QPointF a, QPointF b) const
+{
+    if (!crossing)
+        return rect.contains(a) && rect.contains(b);
+    return segmentTouches(rect, {float(a.x()), float(a.y()), true}, {float(b.x()), float(b.y()), true});
+}
+
+bool SelectionBox::triangle(QPointF a, QPointF b, QPointF c) const
+{
+    if (!crossing)
+        return rect.contains(a) && rect.contains(b) && rect.contains(c);
+    return triangleTouches(rect, {float(a.x()), float(a.y()), true}, {float(b.x()), float(b.y()), true},
+                           {float(c.x()), float(c.y()), true});
+}
 
 void Scene::setObjects(std::vector<SceneObject> objects)
 {
@@ -130,6 +149,14 @@ void Scene::setTransform(size_t index, const QMatrix4x4& transform)
     m_objects[index].transform = transform;
     updateWorldBox(index);
     ++m_version;
+}
+
+void Scene::stretchTool(size_t index, const QMatrix4x4& transform, bool removal)
+{
+    // Dragging through the sketch plane can switch operations before the next
+    // preview arrives. Change the hidden pass together with the visible one.
+    m_objects[index].overlay = removal ? SceneOverlay::Cut : SceneOverlay::None;
+    setTransform(index, transform);
 }
 
 void Scene::setAppearance(size_t index, const QColor& color, float opacity)
@@ -584,7 +611,8 @@ std::vector<SelectionItem> Scene::boxSelect(const Camera& camera, const QRectF& 
     const QMatrix4x4 vp = camera.viewProjection(1.f);
     const float w = float(std::max(1, camera.viewport().width()));
     const float h = float(std::max(1, camera.viewport().height()));
-    const PickKind kind = filter.bodies ? PickKind::Body : filter.faces ? PickKind::Face : filter.edges ? PickKind::Edge : PickKind::None;
+    const PickKind kind = filter.bodies ? PickKind::Body : filter.faces ? PickKind::Face : filter.edges ? PickKind::Edge :
+                          filter.vertices ? PickKind::Vertex : PickKind::None;
     if (kind == PickKind::None)
         return out;
 
@@ -629,6 +657,15 @@ std::vector<SelectionItem> Scene::boxSelect(const Camera& camera, const QRectF& 
             continue;
         }
 
+        if (kind == PickKind::Vertex) {
+            const auto& corners = vertices(i);
+            for (size_t v = 0; v < corners.size(); ++v) {
+                const auto& p = corners[v];
+                if (inside(rect, project(mvp, p.x(), p.y(), p.z())))
+                    out.push_back({obj.id, PickKind::Vertex, int(v)});
+            }
+            continue;
+        }
         if (kind == PickKind::Edge) {
             for (size_t e = 0; e < m.edges.size(); ++e) {
                 const auto& er = m.edges[e];
@@ -639,7 +676,7 @@ std::vector<SelectionItem> Scene::boxSelect(const Camera& camera, const QRectF& 
                     all = all && inside(rect, a) && inside(rect, b);
                     any = any || segmentTouches(rect, a, b);
                 }
-                if (crossing ? any : all)
+                if (er.segmentCount && (crossing ? any : all))
                     out.push_back({obj.id, PickKind::Edge, int(e)});
             }
             continue;
@@ -650,6 +687,8 @@ std::vector<SelectionItem> Scene::boxSelect(const Camera& camera, const QRectF& 
             pts[v] = project(mvp, m.vertices[v].px, m.vertices[v].py, m.vertices[v].pz);
 
         auto faceTest = [&](uint32_t first, uint32_t count) {
+            if (!count)
+                return false;
             if (!crossing) {
                 for (uint32_t j = first; j < first + count; ++j)
                     if (!inside(rect, pts[m.indices[j]]))

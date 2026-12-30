@@ -4,6 +4,8 @@
 #include "cc/doc/Definition.h"
 
 #include <BRepAlgoAPI_Common.hxx>
+#include <BRep_Builder.hxx>
+#include <TopoDS_Compound.hxx>
 #include <BRepClass_FaceClassifier.hxx>
 #include <ElSLib.hxx>
 #include <BRepAdaptor_Curve.hxx>
@@ -544,6 +546,8 @@ static void checkCut(BuildContext& ctx, const Body& b, double vt, const TopoDS_S
         vr += std::abs(volumeOf(s));
     // (2% of the body spare: the quick volume integration is off by percents on long twisted B-spline faces, a helical
     // groove's; what this catches is a result that's empty or nearly.)
+    if (vr > vb + std::max(1e-6, 1e-5 * vb))
+        throw FeatureError("The cut would add material. The original body was kept.");
     if (vr >= vb - vt - 0.02 * vb - 1e-6)
         return;
     const std::string name = ctx.def.bodyNames.count(b.id) ? ctx.def.bodyNames.at(b.id) : b.name;
@@ -615,6 +619,49 @@ void applyTool(BuildContext& ctx, const NamedShape& toolIn, const std::string& o
             touched.push_back(b);
     for (const Body* b : touched)
         rec.bodies.push_back(b->id);
+    // A blind/through cut can cross several separated walls of a single
+    // solid. Split its footprint at the material boundaries. Keep the full
+    // tool for feature history and patterns, and never draw a bridge of
+    // preview material across the air between spans.
+    std::map<std::string, std::vector<NamedShape>> spans;
+    auto mayCrossGap = [](const TopoDS_Shape& shape) {
+        // A circular bore, for example, can split a cut even on a
+        // four-face tube. Only skip the probe on a simple flat block.
+        if (faceCountOf(shape) > 6)
+            return true;
+        for (TopExp_Explorer it(shape, TopAbs_FACE); it.More(); it.Next())
+            if (BRepAdaptor_Surface(TopoDS::Face(it.Current()), false).GetType() != GeomAbs_Plane)
+                return true;
+        return false;
+    };
+    if (op == "cut" && ctx.feature.type == "extrude" &&
+        (touched.size() > 1 || (!touched.empty() && mayCrossGap(touched.front()->shape)))) {
+        size_t count = 0;
+        try {
+            for (const Body* b : touched) {
+                const auto overlap = booleanNamed(BoolOp::Common, b->named(), {tool}, ctx.feature.id);
+                for (const auto& solid : solidsOf(overlap.shape)) {
+                    spans[b->id].push_back({solid, overlap.names});
+                    ++count;
+                }
+            }
+        } catch (const Standard_Failure&) {
+            spans.clear();
+            count = 0;
+        } catch (const FeatureError&) {
+            spans.clear();
+            count = 0;
+        }
+        if (count > 1 && d.value("_preview_tool_only", false)) {
+            BRep_Builder builder;
+            TopoDS_Compound clipped;
+            builder.MakeCompound(clipped);
+            for (const auto& [id, pieces] : spans)
+                for (const auto& piece : pieces)
+                    builder.Add(clipped, piece.shape);
+            rec.shape = {clipped, std::make_shared<FaceNames>()};
+        }
+    }
     ctx.state.tools[ctx.feature.id] = rec;
     // A dialog's live preview of a join / cut / intersect (data "_preview_tool_only", never committed): the tool alone, the
     // bodies as they are; the boolean runs once, when it's added (SolidCraft's). With nothing it touches, as it would be
@@ -650,9 +697,27 @@ void applyTool(BuildContext& ctx, const NamedShape& toolIn, const std::string& o
     for (const Body* b : touched)
         copies.push_back(*b);
     for (const Body& b : copies) {
-        const NamedShape r = booleanNamed(op == "cut" ? BoolOp::Cut : BoolOp::Common, b.named(), {tool}, ctx.feature.id);
-        if (op == "cut")
+        NamedShape r = booleanNamed(op == "cut" ? BoolOp::Cut : BoolOp::Common, b.named(), {tool}, ctx.feature.id);
+        if (op == "cut") {
+            if (auto it = spans.find(b.id); it != spans.end() && it->second.size() > 1) {
+                double removed = 0;
+                for (const auto& span : it->second)
+                    removed += std::abs(volumeOf(span.shape));
+                const double expected = std::abs(volumeOf(b.shape)) - removed;
+                auto consistent = [&] {
+                    double actual = 0;
+                    for (const auto& solid : solidsOf(r.shape))
+                        actual += std::abs(volumeOf(solid));
+                    return std::abs(expected - actual) < std::max(1e-6, removed * 1e-4);
+                };
+                if (!consistent()) {
+                    r = booleanNamed(BoolOp::Cut, b.named(), it->second, ctx.feature.id);
+                    if (!consistent())
+                        throw FeatureError("The cut failed across separate walls. The original body was kept.");
+                }
+            }
             checkCut(ctx, b, std::abs(volumeOf(tool.shape)), r.shape);
+        }
         replaceWithSolids(ctx, b, r, op.c_str());
     }
 }

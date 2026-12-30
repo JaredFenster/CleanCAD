@@ -39,9 +39,9 @@ AppearanceTool::Brush AppearanceTool::currentBrush() const
                 if (look.surface.contains("skin")) { look.surface.erase("skin"); look.surface.erase("texture"); }
             }
         }
-        return {QString::fromStdString(look.color.empty() ? "#b3b8bf" : look.color), tr("Custom"), look.surface};
+        return {QString::fromStdString(look.color.empty() ? kDefaultPaint : look.color), tr("Custom"), look.surface};
     }
-    return {"#b3b8bf", tr("Custom")};
+    return {kDefaultPaint, tr("Custom")};
 }
 void AppearanceTool::finishChanged()
 {
@@ -89,8 +89,8 @@ void AppearanceTool::importSkin()
         if (image.isNull() || image.width() != atlas.at("resolution").get<int>() || image.height() != image.width()) throw std::runtime_error("Skin image size does not match its atlas");
         std::string body, occurrence; cc::doc::splitObjectId(m_picks[0].object, body, occurrence);
         Json surface{{"roughness", .45}, {"metallic", 0.}, {"skin", atlas}, {"texture", {{"image", bytes.toBase64().toStdString()}, {"size", {image.width(), image.height()}}}}};
-        m_host.document()->apply("appearance.set", {{"bodies", {body}}, {"color", "#ffffff"}, {"name", "Body skin"}, {"clear_faces", true}, {"surface", surface}});
-        m_brush = Brush{"#ffffff", tr("Body skin"), surface};
+        m_host.document()->apply("appearance.set", {{"bodies", {body}}, {"color", kUntinted}, {"name", "Body skin"}, {"clear_faces", true}, {"surface", surface}});
+        m_brush = Brush{kUntinted, tr("Body skin"), surface};
         m_host.status(tr("Painted skin applied. Ctrl+Z undoes."));
     } catch (const std::exception& error) { m_host.status(QString::fromUtf8(error.what())); }
 }

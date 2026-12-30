@@ -14,7 +14,8 @@
 //    "size": "M6",                                               // clearance / tapped (ISO metric)
 //    "fit": "close" | "normal" | "loose",                        // clearance fit (ISO 273)
 //    "diameter": <length>,                                       // simple (or override)
-//    "extent": "distance" | "all", "depth": <length>,            // to the end of the cylinder
+//    "extent": "distance" | "all" | "next" | "to",
+//    "depth": <length>, "to": <face, vertex, point or plane>,  // distance or depth target
 //    "tip": "angle" | "flat", "tip_angle": <angle> (118 deg),
 //    "cbore_diameter", "cbore_depth", "csink_diameter", "csink_angle" (90 deg),
 //    "thread_depth": <length> (tapped; default the whole hole), "modeled": false,
@@ -33,7 +34,10 @@
 // Hole faces are named "<f>:wall.<k>", "<f>:tip.<k>", "<f>:cbore.<k>", "<f>:cbore_floor.<k>",
 // "<f>:csink.<k>" (k: the sketch point id, or the index of the point on the face).
 
-#include "Common.h"
+#include "Extent.h"
+
+#include <BRepBndLib.hxx>
+#include <Bnd_Box.hxx>
 #include "StandardParts.h"
 
 #include "cc/doc/Definition.h"
@@ -539,14 +543,20 @@ void buildHole(BuildContext& ctx)
     const double R = dia / 2;
 
     std::vector<const Body*> targets = participants(ctx, d);
-    std::vector<TopoDS_Shape> all;
+    const auto pls = placements(ctx, d);
+    const std::string extent = stringOr(d, "extent", "distance");
+    // Include the start plane. A sketch may be well outside the participating solids.
+    Bnd_Box bounds;
+    for (const auto& pl : pls)
+        bounds.Add(pl.at);
     for (const Body* b : targets)
-        all.push_back(b->shape);
-    const double big = 2 * boxDiagonal(all) + 10;
-    const double depth = stringOr(d, "extent", "distance") == "all" ? big : ctx.length(required(d, "depth"));
+        BRepBndLib::Add(b->shape, bounds);
+    const double big = 2 * std::sqrt(bounds.SquareExtent()) + 10;
+    const double depth = extent == "distance" ? ctx.length(required(d, "depth")) : big;
     if (!(depth > 0))
         throw FeatureError("'depth' must be above 0");
-    const bool angled = stringOr(d, "tip", "angle") == "angle";
+    // Bounded holes end exactly at the selected surface or the first exit, without a tip beyond it.
+    const bool angled = (extent == "distance" || extent == "all") && stringOr(d, "tip", "angle") == "angle";
     const double tipAngle = d.contains("tip_angle") ? ctx.angle(d["tip_angle"]) : 118 * kPi / 180;
     const double tipH = angled ? R / std::tan(tipAngle / 2) : 0;
 
@@ -579,10 +589,28 @@ void buildHole(BuildContext& ctx)
     else
         prof.push_back({{0, depth}, "axis"});
 
-    const auto pls = placements(ctx, d);
+    std::vector<NamedShape> stops;
+    if (extent == "next")
+        for (const Body* b : targets)
+            stops.push_back(b->named());
     std::vector<NamedShape> tools;
-    for (const auto& pl : pls)
-        tools.push_back(holeTool(pl, prof, ctx.feature.id));
+    for (const auto& pl : pls) {
+        NamedShape drill = holeTool(pl, prof, ctx.feature.id);
+        if (extent == "next" || extent == "to") {
+            // Limit each placement before combining the tools. Two centres can encounter different
+            // walls even on one body, and the same body can resume across a gap.
+            if (extent == "to")
+                stops = {holeDepthLimit(ctx, required(d, "to"), pl.at, pl.dir, big)};
+            if (stops.empty())
+                throw FeatureError("'extent': To Next needs a body in the drilling direction");
+            const auto split = booleanNamed(BoolOp::Common, drill, stops, ctx.feature.id);
+            const auto piece = firstPiece(split.shape, pl.at, gp_Vec(pl.dir));
+            if (piece.IsNull())
+                throw FeatureError("'extent': nothing in the way of this hole in the drilling direction");
+            drill = {piece, split.names};
+        }
+        tools.push_back(drill);
+    }
     const NamedShape tool = fuseAllNamed(tools, ctx.feature.id);
     applyTool(ctx, tool, "cut", d);
 
@@ -824,8 +852,10 @@ FeatureType makeHoleType()
         if (d.contains("size") && d["size"].is_string())
             sizeOf(d["size"].get<std::string>());
         const std::string extent = stringOr(d, "extent", "distance");
-        if (extent != "distance" && extent != "all")
-            throw FeatureError("'extent' must be distance or all");
+        if (extent != "distance" && extent != "all" && extent != "next" && extent != "to")
+            throw FeatureError("'extent' must be distance, all, next or to");
+        if (extent == "to" && (!d.contains("to") || d["to"].is_null()))
+            throw FeatureError("missing 'to': pick a face, plane or point for the hole depth");
         if (extent == "distance" && !d.contains("depth"))
             throw FeatureError("missing 'depth'");
         if (!d.contains("diameter") && !d.contains("size"))
@@ -850,6 +880,11 @@ FeatureType makeHoleType()
         std::vector<std::string> refs;
         if (d.contains("sketch") && d["sketch"].is_string())
             refs.push_back(d["sketch"].get<std::string>());
+        if (d.contains("to") && d["to"].is_string()) {
+            const auto to = d["to"].get<std::string>();
+            if (to != "XY" && to != "XZ" && to != "YZ" && to != "O")
+                refs.push_back(to);
+        }
         return refs;
     };
     t.expressions = [](Json& d, const FeatureType::ExprVisitor& visit) {

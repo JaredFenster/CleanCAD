@@ -113,13 +113,14 @@ struct Dimension {
     // horizontal or vertical like two points), not across the line.
     bool midpoint = false;
     // A distance with a circle / arc among its references: 0 as before (two circles: between
-    // their radii), 1 from its centre, 2 from its edge (tangent: the centre distance less the
-    // radius, the edge nearer the other end).
+    // their radii), 1 from its centre, 2 from its tangent edge.
     int edge = 0;
     // Tangent (edge 2): which way it measures, fixed by the geometry when first solved (as flip):
     // 1 the centre distance less the radii; -1 the radii less it (the other end within the
     // radius: a line across the arc, a point inside its reach); -2 two circles one inside the
     // other, the gap between them (the bigger radius less the distance and the smaller one).
+    // 2 measures to the far side, adding the radius of each circle or arc.
+    static constexpr int OutsideSpan = 2;
     int side = 0;
     // Not drawn: an offset's dimensions after its first, which hold the same parameter (Fusion
     // shows one offset dimension).
@@ -203,6 +204,9 @@ std::array<double, 2> angleDirection(const Sketch& sketch, const Curve& curve, i
 
 std::optional<ConstraintType> constraintTypeFromName(const std::string& name);
 const char* constraintTypeName(ConstraintType t);
+// Canonical identity of a geometric relation. Empty for relations whose
+// meaning also depends on values or an external source.
+std::vector<std::string> relationKey(ConstraintType type, std::vector<std::string> refs, int half = 0);
 std::optional<DimensionType> dimensionTypeFromName(const std::string& name);
 const char* dimensionTypeName(DimensionType t);
 

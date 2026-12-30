@@ -44,10 +44,14 @@ void styleButton(QToolButton* button, QAction* action)
     QString label = action->text().remove('&').remove(QStringLiteral("..."));
     static const QHash<QString, QString> shortLabels{
         {"create_sketch", QObject::tr("Sketch")}, {"change_parameters", QObject::tr("Parameters")},
+        {"new_component", QObject::tr("Component")}, {"insert_derive", QObject::tr("Derive")},
+        {"insert_sketch_from_assembly", QObject::tr("Ref. Sketch")},
+        {"axis_through_cylinder_cone_torus", QObject::tr("Axis")}, {"section_analysis", QObject::tr("Section")},
+        {"point_at_vertex", QObject::tr("Vertex Point")}, {"plane_at_angle", QObject::tr("Angle Plane")},
         {"rectangular_pattern", QObject::tr("Rect. Pattern")}, {"circular_pattern", QObject::tr("Circ. Pattern")},
         {"finish_sketch", QObject::tr("Finish Sketch")}};
     if (shortLabels.contains(action->objectName())) label = shortLabels.value(action->objectName());
-    const int width = options.labels ? std::clamp(button->fontMetrics().horizontalAdvance(label) + 14, 48, 100) : iconSize() + 14;
+    const int width = options.labels ? std::clamp(button->fontMetrics().horizontalAdvance(label) + 12, 46, 100) : iconSize() + 14;
     button->setIconSize(QSize(iconSize(), iconSize()));
     button->setToolButtonStyle(options.labels ? Qt::ToolButtonTextUnderIcon : Qt::ToolButtonIconOnly);
     button->setText(button->fontMetrics().elidedText(label, Qt::ElideRight, width - 10));
@@ -82,7 +86,7 @@ QMenu* dropdown(QWidget* parent)
 RibbonGroup::RibbonGroup(const QString& key, const QString& caption, QWidget* parent) : QWidget(parent), m_key(key)
 {
     auto* v = new QVBoxLayout(this);
-    v->setContentsMargins(6, 4, 6, 1);
+    v->setContentsMargins(5, 4, 5, 1);
     v->setSpacing(0);
     m_icons = new QHBoxLayout;
     m_icons->setSpacing(2);
@@ -477,7 +481,7 @@ Ribbon::Ribbon(QWidget* parent) : QWidget(parent)
     tabs->setAttribute(Qt::WA_StyledBackground);
     tabs->setFixedHeight(26);
     m_tabRow = new QHBoxLayout(tabs);
-    m_tabRow->setContentsMargins(10, 0, 6, 0);
+    m_tabRow->setContentsMargins(8, 0, 6, 0);
     m_tabRow->setSpacing(2);
     m_tabRow->addStretch(1);
     v->addWidget(tabs);

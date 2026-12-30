@@ -152,11 +152,16 @@ BrowserPanel::BrowserPanel(cc::render::Viewport* canvas) : CanvasPanel(canvas, A
     setMinimumWidth(280);
     resize(280, height());
     auto* v = new QVBoxLayout(this);
-    v->setContentsMargins(6, 4, 6, 6);
-    v->setSpacing(2);
-    auto* header = new QHBoxLayout;
-    header->setContentsMargins(2, 0, 0, 0);
+    v->setContentsMargins(1, 1, 1, 5);
+    v->setSpacing(4);
+    auto* bar = new QWidget(this);
+    bar->setObjectName("browserHeader");
+    bar->setAttribute(Qt::WA_StyledBackground);
+    auto* header = new QHBoxLayout(bar);
+    header->setContentsMargins(7, 5, 8, 5);
+    header->setSpacing(5);
     m_collapse = new QToolButton(this);
+    m_collapse->setObjectName("browser:collapse");
     m_collapse->setText(QStringLiteral("▾"));
     m_collapse->setAutoRaise(true);
     m_collapse->setFixedSize(18, 18);
@@ -191,7 +196,7 @@ BrowserPanel::BrowserPanel(cc::render::Viewport* canvas) : CanvasPanel(canvas, A
         QMetaObject::invokeMethod(this, [this] { emit showAllBodiesRequested(); }, Qt::QueuedConnection);   // (the rows are rebuilt)
     });
     header->addWidget(m_showAll);
-    v->addLayout(header);
+    v->addWidget(bar);
 
     m_tree = new BrowserTree(this);
     m_tree->setObjectName("browser:tree");
@@ -218,7 +223,10 @@ BrowserPanel::BrowserPanel(cc::render::Viewport* canvas) : CanvasPanel(canvas, A
     m_tree->setDragDropMode(QAbstractItemView::DragDrop);
     m_tree->setDefaultDropAction(Qt::MoveAction);
     m_tree->viewport()->installEventFilter(this);
-    v->addWidget(m_tree, 1);
+    auto* treeRow = new QHBoxLayout;
+    treeRow->setContentsMargins(5, 0, 5, 0);
+    treeRow->addWidget(m_tree);
+    v->addLayout(treeRow, 1);
 
     connect(m_collapse, &QToolButton::clicked, this, [this] {
         m_tree->setVisible(!m_tree->isVisible());
@@ -882,6 +890,9 @@ void BrowserPanel::rebuild()
     const auto& def = m_result ? m_result->definition : nullptr;
     const QString docName = def ? QString::fromStdString(def->name) : tr("Untitled");
     QTreeWidgetItem* doc = add(nullptr, docName, def && def->isAssembly() ? "document-assembly" : "document", "doc", true);
+    QFont docFont = doc->font(0);
+    docFont.setWeight(QFont::DemiBold);
+    doc->setFont(0, docFont);
 
     QTreeWidgetItem* origin = add(doc, tr("Origin"), "folder", "origin", true);
     add(origin, QStringLiteral("O"), "point3d", "origin:O", true);
@@ -1244,8 +1255,14 @@ void BrowserPanel::fitHeight()
         rows += shown;
     }
     // Reparenting an editor temporarily hides its ancestors. Only the tree's own collapse state affects its height.
-    const int tree = !m_tree->isHidden() ? rows * 22 + 6 : 0;
-    m_canvas->setProperty("browserContentHeight", 30 + tree);
+    const bool collapsed = m_tree->isHidden();
+    // The tree's minimum size can still be cached on the click that hides it.
+    // Measure just the header, then include space for rows only when expanded.
+    const QMargins margins = layout()->contentsMargins();
+    const int heading = m_collapse->parentWidget()->sizeHint().height() + margins.top() + margins.bottom();
+    const int body = collapsed ? 0 : layout()->spacing() + rows * 22 + 6;
+    m_canvas->setProperty("browserContentHeight", heading + body);
+    m_canvas->setProperty("browserCollapsed", collapsed);
     CanvasPanel::refreshLayout(m_canvas);
 }
 

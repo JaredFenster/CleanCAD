@@ -126,8 +126,7 @@ void MainWindow::showScreenshot()
                 throw std::runtime_error("The active document changed. Close and reopen Screenshot for that document.");
             cc::render::ViewWindow::CaptureOptions options;
             const QString key = background->currentData().toString();
-            if (key == "white") options.background = Qt::white;
-            else if (key == "black") options.background = Qt::black;
+            if (key == "white" || key == "black") options.background = QColor::fromString(key);
             options.includeGrid = grid->isChecked();
             options.includeHud = false;
             m_viewport->view()->finishFlight();

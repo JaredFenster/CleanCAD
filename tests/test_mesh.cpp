@@ -1,10 +1,13 @@
 #include "cc/doc/Document.h"
+#include "cc/doc/Section.h"
 #include "cc/kernel/DemoParts.h"
 #include "cc/kernel/Mesh.h"
 #include "cc/kernel/MeshCache.h"
 #include "cc/kernel/Slice.h"
 
 #include <BRepAlgoAPI_Cut.hxx>
+#include <BRepAlgoAPI_Fuse.hxx>
+#include <BRepBuilderAPI_NurbsConvert.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
 #include <gp_Ax2.hxx>
@@ -43,6 +46,26 @@ TEST_CASE("silhouette candidates come from curved faces only")
         REQUIRE(l1 == Approx(1.f).margin(1e-3));
     }
     CHECK(bracket.deflection > 0);
+}
+
+TEST_CASE("tangent spline patches keep the shared ring but hide each cylinder's closing seam")
+{
+    const auto lower = BRepPrimAPI_MakeCylinder(7, 4).Shape();
+    const auto upper = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, 4), gp::DZ()), 7, 5).Shape();
+    const auto joined = BRepAlgoAPI_Fuse(lower, upper).Shape();
+    const auto splines = BRepBuilderAPI_NurbsConvert(joined).Shape();
+    const auto mesh = tessellate(splines);
+    REQUIRE(mesh.faces.size() == 4);
+    REQUIRE(mesh.edges.size() == 3);
+    std::vector<float> heights;
+    for (const auto& edge : mesh.edges) {
+        REQUIRE(edge.segmentCount > 2);
+        heights.push_back(mesh.edgeLines[6 * edge.firstSegment + 2]);
+    }
+    std::sort(heights.begin(), heights.end());
+    CHECK(heights[0] == Approx(0).margin(1e-5));
+    CHECK(heights[1] == Approx(4));
+    CHECK(heights[2] == Approx(9));
 }
 
 TEST_CASE("finer tolerance, more triangles; the copy leaves the shape alone")
@@ -425,6 +448,48 @@ TEST_CASE("a cut through a hole leaves a hole in the cap, and pieces get their o
     REQUIRE(across.cap);
     const double half = (60.0 * 40 - 2 * std::numbers::pi * 36) * 10 / 2;
     CHECK(enclosedVolume(*across.kept) + enclosedVolume(*across.cap) == Approx(half).margin(half * 1e-3));
+}
+
+TEST_CASE("coincident section planes share a cut and preserve each analysis's zone signs")
+{
+    using cc::doc::SectionCells;
+    using cc::doc::SectionPlane;
+    const SectionPlane x{{0, 0, 0}, {1, 0, 0}}, y{{0, 0, 0}, {0, 1, 0}};
+    const SectionPlane same{{0, 7, 8}, {1, 0, 0}}, opposite{{0, -2, 0}, {-1, 0, 0}};
+    SectionCells cells;
+    REQUIRE(cells.add(SectionCells::planar(x)));
+    for (size_t i = 0; i < kMaxSlicePlanes; ++i)
+        REQUIRE(cells.add(SectionCells::planar(same)));
+    CHECK(cells.planes.size() == 1);
+    CHECK(cells.kept == std::vector<char>{1, 0});
+
+    // Keep x <= 0, then remove the zone y > 0, -x > 0.
+    REQUIRE(cells.add(SectionCells::zonal({y, opposite}, {"++"})));
+    CHECK(cells.planes.size() == 2);
+    CHECK(cells.kept == std::vector<char>{1, 0, 0, 0});
+    REQUIRE(cells.add(SectionCells::planar(opposite)));
+    CHECK(cells.kept == std::vector<char>{0, 0, 0, 0});
+
+    // A pair of different offsets still encloses a slab.
+    SectionCells slab = SectionCells::planar(x);
+    REQUIRE(slab.add(SectionCells::planar({{-2, 0, 0}, {-1, 0, 0}})));
+    CHECK(slab.planes.size() == 2);
+    CHECK(slab.kept == std::vector<char>{1, 0, 0, 0});
+
+    // A single zonal analysis can also reference the same plane more than once.
+    const auto mesh = std::make_shared<MeshData>(tessellate(BRepPrimAPI_MakeBox(gp_Pnt(-5, -5, 0), 10, 10, 10).Shape()));
+    const std::vector<SectionPlane> repeated{x, same, opposite};
+    const auto zones = cc::doc::sectionZones(repeated, {"--+"}, {{mesh}});
+    REQUIRE(zones.size() == 2);
+    CHECK(zones[0].signs == "++-");
+    CHECK_FALSE(zones[0].removed);
+    CHECK(zones[1].signs == "--+");
+    CHECK(zones[1].removed);
+    CHECK(zones[1].volume == Approx(500));
+    SectionCells single;
+    REQUIRE(single.add(SectionCells::zonal(repeated, {"--+"})));
+    CHECK(single.planes.size() == 1);
+    CHECK(single.kept == std::vector<char>{0, 1});
 }
 
 TEST_CASE("a mesh cut into zones: cells taken away, caps only where kept meets removed")

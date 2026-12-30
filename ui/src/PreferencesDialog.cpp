@@ -1,8 +1,12 @@
 #include "cc/ui/PreferencesDialog.h"
+#include "ViewportColours.h"
 
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QColorDialog>
+#include <QLineEdit>
+#include <QSignalBlocker>
 #include <QFormLayout>
 #include <QDialogButtonBox>
 #include <QGridLayout>
@@ -82,11 +86,13 @@ QPixmap presetChip(const theme::ThemePreset& preset, qreal dpr)
         p.fillRect(QRectF(15, 33 + i * 10, 34 - i * 4, 2), pl.textDim);
     }
     p.setPen(QPen(pl.iconOutline, 1));
-    p.setBrush(pl.bodyMid);
+    const QColor part = theme::partColourOverride(preset.body);
+    const QColor face = part.isValid() ? part : pl.modelBody;
+    p.setBrush(face.darker(133));
     p.drawPolygon(QPolygonF({{139, 43}, {184, 54}, {184, 73}, {139, 61}}));
-    p.setBrush(pl.bodyLo);
+    p.setBrush(face.darker(163));
     p.drawPolygon(QPolygonF({{184, 54}, {220, 41}, {220, 60}, {184, 73}}));
-    p.setBrush(pl.bodyHi);
+    p.setBrush(face);
     p.drawPolygon(QPolygonF({{139, 43}, {175, 31}, {220, 41}, {184, 54}}));
     p.setPen(QPen(pl.accent, 2));
     p.drawLine(139, 43, 175, 31);
@@ -197,7 +203,48 @@ QWidget* PreferencesDialog::buildTheme()
     auto* v = new QVBoxLayout(page);
     v->setContentsMargins(14, 12, 14, 12);
     v->setSpacing(6);
-    v->addWidget(note(tr("Choose a workspace. Neutral surfaces keep the model in focus; blue marks actions and amber marks worked faces."), page));
+    auto* colours = new QHBoxLayout;
+    auto* colourLabel = heading(tr("Default part colour"), page);
+    auto* pick = new QPushButton(tr("Choose…"), page);
+    pick->setObjectName("theme:part_colour");
+    pick->setIconSize(QSize(22, 22));
+    auto* hex = new QLineEdit(page);
+    hex->setObjectName("theme:part_hex");
+    hex->setAccessibleName(tr("Default part colour in hex"));
+    hex->setToolTip(tr("Enter a colour such as %1 and press Enter.").arg(theme::cream.name().toUpper()));
+    hex->setFixedWidth(100);
+    hex->setMaxLength(7);
+    auto* reset = new QPushButton(tr("Reset to cream"), page);
+    reset->setObjectName("theme:part_reset");
+    for (auto* button : {pick, reset})
+        button->setAutoDefault(false);
+    colours->addWidget(colourLabel);
+    colours->addStretch();
+    colours->addWidget(pick);
+    colours->addWidget(hex);
+    colours->addWidget(reset);
+    v->addLayout(colours);
+    v->addWidget(note(tr("Applies to unpainted parts and feature previews. Assigned materials and appearances keep their colours."), page));
+    auto applyPart = [this](const QColor& colour) {
+        if (!colour.isValid())
+            return;
+        QSettings().setValue(theme::partColourKey, colour.name());
+        choose(theme::currentTheme());
+    };
+    connect(pick, &QPushButton::clicked, this, [this, applyPart] {
+        applyPart(QColorDialog::getColor(theme::pal().modelBody, this, tr("Default part colour")));
+    });
+    connect(reset, &QPushButton::clicked, this, [applyPart] { applyPart(theme::cream); });
+    connect(hex, &QLineEdit::editingFinished, this, [hex, applyPart] {
+        QString code = hex->text().trimmed();
+        if (!code.startsWith('#'))
+            code.prepend('#');
+        const QColor colour(code);
+        if (code.size() == 7 && colour.isValid() && colour.rgb() != theme::pal().modelBody.rgb())
+            applyPart(colour);
+        hex->setText(theme::pal().modelBody.name().toUpper());
+    });
+    v->addSpacing(6);
     m_summary = new QLabel(page);
     m_summary->setObjectName("theme:summary");
     v->addWidget(m_summary);
@@ -278,6 +325,7 @@ QWidget* PreferencesDialog::buildTheme()
         connect(s, &QPushButton::clicked, this, [this, id = b.id] {
             theme::ThemeChoice c = theme::currentTheme();
             c.body = id;
+            QSettings().setValue(theme::partColourKey, QStringLiteral("theme"));
             choose(c);
         });
         m_body[b.id] = s;
@@ -312,7 +360,7 @@ QWidget* PreferencesDialog::buildTheme()
              {"one", tr("One accent"), tr("Every tool the same")},
              {"cad", tr("CAD operations"), tr("Neutral metal, blue operations and amber worked faces")},
              {"kind", tr("By kind of tool"), tr("Sketch blue, constraints green, create amber, modify coral, construct teal, inspect violet")},
-             {"does", tr("By what it does"), tr("Adds amber and removes coral, as the extrude preview does; changes violet, draws blue, holds green, looks teal")}}) {
+             {"does", tr("By what it does"), tr("Add in amber, remove in coral, change in violet, draw in blue, constrain in green and inspect in teal")}}) {
         auto* s = swatch("theme:usage:" + id, label, page);
         s->setToolTip(tip);
         s->setStyleSheet(QString());
@@ -440,8 +488,15 @@ void PreferencesDialog::markSwatches()
     const theme::ThemeChoice& c = theme::currentTheme();
     for (auto& [id, b] : m_mode)
         b->setChecked((id == QLatin1String("dark")) == theme::dark());
+    const QColor part = theme::partColourOverride(c.body);
+    if (auto* button = findChild<QPushButton*>("theme:part_colour"))
+        button->setIcon(QIcon(accentChip(theme::pal().modelBody, devicePixelRatioF())));
+    if (auto* hex = findChild<QLineEdit*>("theme:part_hex")) {
+        const QSignalBlocker quiet(hex);
+        hex->setText(theme::pal().modelBody.name().toUpper());
+    }
     for (auto& [id, b] : m_body)
-        b->setChecked(id == c.body);
+        b->setChecked(!part.isValid() && id == c.body);
     for (auto& [id, b] : m_accent)
         b->setChecked(c.usage == QLatin1String("one") && id == c.accent);
     for (auto& [id, b] : m_usage)
@@ -459,6 +514,8 @@ void PreferencesDialog::markSwatches()
         for (const theme::BodyColour& b : theme::bodyColours())
             if (b.id == c.body)
                 body = b.name;
+        if (part.isValid())
+            body = part == theme::cream ? tr("Cream") : part.name().toUpper();
         for (const theme::AccentColour& a : theme::accentColours())
             if (a.id == c.accent)
                 accent = a.name;

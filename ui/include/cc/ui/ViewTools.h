@@ -94,6 +94,9 @@ public:
     ~MeasureTool() override;
     void modelChanged() override;
 
+    bool canBoxSelect() override { return m_pressed; }
+    void cancelPress() override { m_pressed = false; }
+    void selectBox(const cc::render::SelectionBox& box) override;
     bool mousePress(QMouseEvent*) override;
     bool mouseMove(QMouseEvent*) override;
     bool mouseRelease(QMouseEvent*) override;
@@ -107,6 +110,7 @@ private:
         std::string reference;
     };
     void pick(QPointF logical);
+    void takeHit(const cc::render::PickHit& hit);
     void restart();
     void update();
     void applyFilter();
@@ -188,6 +192,9 @@ public:
     ~AppearanceTool() override;
     void modelChanged() override;
 
+    bool canBoxSelect() override { return m_pressed && !m_brush; }
+    void cancelPress() override { m_pressed = false; }
+    void selectBox(const cc::render::SelectionBox& box) override;
     bool mousePress(QMouseEvent*) override;
     bool mouseMove(QMouseEvent*) override;
     bool mouseRelease(QMouseEvent*) override;
@@ -195,6 +202,11 @@ public:
     void cursorMoved(QPointF) override;
 
 private:
+    // colour-data begin: material values written to the design, independent of the workspace.
+    static constexpr const char* kDefaultPaint = "#b3b8bf";
+    static constexpr const char* kSteelPaint = "#b8bdc3";
+    static constexpr const char* kUntinted = "#ffffff";
+    // colour-data end
     struct Brush {
         QString color, name;   // color empty: no appearance (back to the body's / the default)
         cc::doc::Json surface = cc::doc::Json::object();
@@ -248,6 +260,9 @@ public:
     ~DeviationTool() override;
     void modelChanged() override;
 
+    bool canBoxSelect() override { return m_pressed; }
+    void cancelPress() override { m_pressed = false; }
+    void selectBox(const cc::render::SelectionBox& box) override;
     bool mousePress(QMouseEvent*) override;
     bool mouseMove(QMouseEvent*) override;
     bool mouseRelease(QMouseEvent*) override;
@@ -287,6 +302,9 @@ public:
     ~InterferenceTool() override;
     void modelChanged() override;
 
+    bool canBoxSelect() override { return m_pressed; }
+    void cancelPress() override { m_pressed = false; }
+    void selectBox(const cc::render::SelectionBox& box) override;
     bool mousePress(QMouseEvent*) override;
     bool mouseMove(QMouseEvent*) override;
     bool mouseRelease(QMouseEvent*) override;
@@ -358,7 +376,7 @@ private:
     void pick(QPointF logical);
     void update();           // the view: the cut, the arrow and the callouts
     void updateArrow();
-    bool arrowFrame(QVector3D& base, QVector3D& dir, float& length) const;
+    bool arrowFrame(QVector3D& base, QVector3D& dir) const;
     double offsetValue() const;
     cc::doc::Json planeOfFace(size_t object, int face) const;   // a plane from a scene object's flat face, or null
     void ok();

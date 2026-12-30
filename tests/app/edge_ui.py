@@ -1,4 +1,4 @@
-"""Dimensions from a circle's centre or edge (right-click Center / Tangent, while placing it and
+"""Dimensions from a circle's centre or edge (right-click Center / Tangent Inner / Tangent Outer, while placing it and
 after), an arc radius's leader, and the extrude value box taking a negative number typed after
 the old one is deleted. Driven by hand in the window.
 
@@ -53,7 +53,7 @@ click(20, 0)                                    # the point
 x, y = px(10, 6)
 cc.app.mouse("move", x, y)
 cc.app.mouse("click", x, y, button="right")
-cc.app.mouse("trigger", 0, 0, button="Tangent", widget="sketch:dimension_menu")
+cc.app.mouse("trigger", 0, 0, button="Tangent Inner", widget="sketch:dimension_menu")
 cc.app.mouse("click", x, y)
 cc.app.type("12")
 cc.app.key("Return")
@@ -85,6 +85,51 @@ y15 = s.points[ln.p0][1]
 checks["circle_centre_to_line"] = abs(y15 - 18) < 1e-6
 cc.app.key("Escape")
 cc.app.finish_sketch()
+
+# Outside tangency: changing to Tangent later and choosing it while placing
+# both use the far sides of the circles, including an arc's parent radius.
+for use_arc in (False, True):
+    pair = cc.Design("Outer span")
+    sketch = pair.sketch("pair", "XY")
+    left = sketch.circle((0, 0), r=5)
+    if use_arc:
+        right = sketch.arc((24, 0), (27, 0), (24, 3))
+        sketch.radius(right, 3)
+    else:
+        right = sketch.circle((24, 0), r=3)
+    cc.app.edit_sketch(sketch)
+    cc.app.view("top")
+    cc.app.fit()
+    cc.app.sketch_tool("dimension")
+    click(5 * math.cos(4.0), 5 * math.sin(4.0))
+    click(24 + 3 * math.cos(.7), 3 * math.sin(.7))
+    x, y = px(12, 7)
+    cc.app.mouse("move", x, y)
+    if use_arc:
+        cc.app.mouse("click", x, y, button="right")
+        cc.app.mouse("trigger", 0, 0, button="Tangent Outer", widget="sketch:dimension_menu")
+    cc.app.mouse("click", x, y)
+    if use_arc:
+        cc.app.type("38")
+        cc.app.key("Return")
+    else:
+        cc.app.key("Escape")
+    cc.app.sketch_tool("select")
+    dist = [k for k in sketch.dimensions if k["type"] == "distance"]
+    if dist and not use_arc:
+        at = cc.app.dimension_label(dist[0]["id"])
+        if at:
+            cc.app.mouse("move", *at)
+            cc.app.mouse("click", *at, button="right")
+            cc.app.mouse("trigger", 0, 0, button="Tangent Outer", widget="sketch:dimension_menu")
+    dist = [k for k in sketch.dimensions if k["type"] == "distance"]
+    span = 38 if use_arc else 32
+    points = sketch.points
+    checks["outside_arc" if use_arc else "outside_circles"] = (
+        len(dist) == 1 and stored(sketch, dist[0]["id"]).get("side") == 2 and
+        abs(dist[0]["value"] - span) < 1e-6 and
+        abs(abs(points[right.center][0] - points[left.center][0]) + 8 - span) < 1e-5)
+    cc.app.finish_sketch()
 
 # An arc's radius: the flat part under the value goes on the way the leader goes.
 d2 = cc.Design("arcr")

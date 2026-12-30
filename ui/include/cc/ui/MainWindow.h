@@ -556,7 +556,7 @@ private:
         std::string sketch;  // feature id
         std::shared_ptr<cc::sketch::Sketch> preview;
         std::vector<std::pair<std::string, std::array<double, 2>>> start;   // dragged points
-        double u0 = 0, v0 = 0;
+        double u0 = 0, v0 = 0, lastDu = 0, lastDv = 0;
         uint64_t waitGeneration = 0;   // the committed drag's result (the preview shows till then)
         bool active = false;
     };

@@ -85,6 +85,9 @@ struct OverlayText {
     QPointF stackDir;
     bool stackPinned = false;
     QColor stackLine = Qt::transparent;
+    // For text printed on a plane, the world displacements per logical
+    // pixel, measured from at. Zero vectors keep ordinary screen lettering.
+    QVector3D planeRight, planeDown;
 };
 
 struct Overlay {
@@ -92,7 +95,8 @@ struct Overlay {
     std::vector<OverlayLine> lines;
     std::vector<OverlayPoint> points;
     std::vector<OverlayText> texts;
-    bool empty() const { return triangles.empty() && lines.empty() && points.empty() && texts.empty(); }
+    bool editingSketch = false;
+    bool empty() const { return !editingSketch && triangles.empty() && lines.empty() && points.empty() && texts.empty(); }
 };
 
 // Reference geometry in the model's space (visible sketches, the origin, construction planes
@@ -136,6 +140,18 @@ struct ModelImage {
     const std::vector<float>& normalData() const { return geometry ? geometry->normals : normals; }
 };
 
+// A window encloses geometry, a crossing also takes anything it touches.
+struct SelectionBox {
+    QRectF rect;  // normalized, in logical screen pixels
+    bool crossing;
+    Qt::KeyboardModifiers modifiers;
+
+    SelectionBox(QPointF start, QPointF end, Qt::KeyboardModifiers mods)
+        : rect(QRectF(start, end).normalized()), crossing(end.x() < start.x()), modifiers(mods) {}
+    bool segment(QPointF a, QPointF b) const;
+    bool triangle(QPointF a, QPointF b, QPointF c) const;
+};
+
 // Takes the view's left button, hover and keys (a sketch tool); the middle button and the wheel
 // keep navigating. Positions are in logical pixels. Return true when handled.
 class ViewInputHandler {
@@ -159,6 +175,9 @@ public:
     virtual bool allowsSelectOther() { return false; }
     // The press it was given won't be followed by its release (Select Other took over): forget it.
     virtual void cancelPress() {}
+    // Opt in only for pending picks. Manipulators and drawing drags keep the mouse.
+    virtual bool canBoxSelect() { return false; }
+    virtual void selectBox(const SelectionBox&) {}
 };
 
 // What the user does with reference geometry (ids as given to its lines, points and quads):

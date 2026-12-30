@@ -88,8 +88,31 @@ def run():
     cc.app.preferences("theme")
     cc.app.wait(50)
     check("Preferences opens at Theme", cc.app.visible_widget("theme:summary"))
-    check("the summary says so", "Dark" in cc.app.widget_text("theme:summary") and "Steel" in cc.app.widget_text("theme:summary"),
-          cc.app.widget_text("theme:summary"))
+    check("cream by default", "Dark" in cc.app.widget_text("theme:summary") and "Cream" in cc.app.widget_text("theme:summary")
+          and cc.app.widget_text("theme:part_hex") == "#F2E5CB", cc.app.widget_text("theme:summary"))
+
+    def sample():
+        path = os.path.join(shots or os.environ.get("TEMP", "/tmp"), "theme_default_part.png")
+        cc.app.wait(80)
+        cc.app.screenshot(path)
+        w, h = png_size(path)
+        return pixel(path, w // 2, h // 2)
+
+    def part_colour(value):
+        cc.app.set_widget("theme:part_hex", value)
+        cc.app.key("Return", widget="theme:part_hex")
+        cc.app.wait(150)
+
+    cream = sample()
+    check("cream part in viewport", cream[0] > cream[1] > cream[2], cream)
+    part_colour("70A4CD")
+    blue = sample()
+    check("hex changes unpainted part", blue[2] > blue[0] + 30, blue)
+    part_colour("#xxbad")
+    check("invalid hex reverts", cc.app.widget_text("theme:part_hex") == "#70A4CD" and sample() == blue)
+    click("theme:part_reset")
+    check("cream restored", sample() == cream)
+
 
     check("custom colours start collapsed", not cc.app.visible_widget("theme:custom"))
     click("theme:custom_toggle")
@@ -166,6 +189,7 @@ def run():
     cc.app.screenshot(c_path)
     own_a = pixel(c_path, *at)
     cc.app.theme(body="copper", accent="teal")
+    part_colour("#AABB44")
     cc.app.wait(30)
     cc.app.screenshot(c_path)
     own_b = pixel(c_path, *at)

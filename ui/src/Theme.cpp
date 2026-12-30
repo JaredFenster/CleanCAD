@@ -1,4 +1,5 @@
 #include "cc/ui/Theme.h"
+#include "ViewportColours.h"
 
 #include <QDir>
 #include <QFile>
@@ -12,6 +13,13 @@
 #include <cmath>
 
 namespace cc::ui::theme {
+
+const QColor cream{0xf2, 0xe5, 0xcb};
+
+QColor originPlaneColour()
+{
+    return tokens().canvasTop.lightness() < 128 ? QColor(99, 182, 252) : QColor(34, 116, 200);
+}
 
 // The tokens' values are theme.md's (docs/solidcraft/theme.md 4), measured against each other with the WCAG formula:
 // tests/test_theme.cpp holds them to it for every mode, body and accent.
@@ -46,20 +54,20 @@ const QList<BodyColour> kBodies{
 // The accents (the chrome's; the icons' too, under the usage). Light values for the light toolbar, dark for the dark one;
 // what's drawn is moved as far as it needs to stand against the toolbar (paletteFor).
 const QList<AccentColour> kAccents{
-    {"blue", "Blue", rgb(0x78A8D0), rgb(0x356C9A)},
+    {"blue", "Blue", rgb(0x75BDFF), rgb(0x066DC5)},
     {"teal", "Teal", rgb(0x2CC4B8), rgb(0x0E8A82)},
     {"green", "Green", rgb(0x4FC97A), rgb(0x1E8A4A)},
     {"citron", "Citron", rgb(0xCDD64A), rgb(0x8A910F)},
-    {"amber", "Amber", rgb(0xC2A16C), rgb(0x94713D)},
+    {"amber", "Amber", rgb(0xFFBC55), rgb(0xB46A07)},
     {"orange", "Orange", rgb(0xFF8A3D), rgb(0xC85A0C)},
     {"coral", "Coral", rgb(0xFF6B5E), rgb(0xCC3A2E)},
     {"magenta", "Magenta", rgb(0xF06BB4), rgb(0xB82D7C)},
     {"violet", "Violet", rgb(0xA78BFA), rgb(0x6D4FD8)},
 };
 const QList<ThemePreset> kPresets{
-    {"Studio", "Cool light panels and a neutral grey canvas", "steel", "blue", "cad", "studio", Mode::Light},
+    {"Studio", "White ribbon and a pale blue-grey canvas", "steel", "blue", "cad", "studio", Mode::Light},
     {"Drafting", "Warm white surfaces with a paper-like canvas", "steel", "blue", "cad", "drafting", Mode::Light},
-    {"Graphite", "Balanced charcoal panels for everyday modelling", "steel", "blue", "cad", "graphite", Mode::Dark},
+    {"Graphite", "Cool charcoal panels and a slate canvas", "steel", "blue", "cad", "graphite", Mode::Dark},
     {"Carbon", "Deep neutral surfaces with clear separation", "steel", "blue", "cad", "carbon", Mode::Dark},
 };
 
@@ -74,20 +82,20 @@ void workspaceSurfaces(Palette& p, const ThemeChoice& c)
 {
     const QString id = profileForMode(c.profile, c.mode);
     if (id == QLatin1String("studio")) {
-        p.appBar = rgb(0xE3E6EA); p.toolbar = rgb(0xF4F5F7); p.card = rgb(0xF9FAFB);
-        p.timeline = rgb(0xE9ECEF); p.field = p.menu = rgb(0xFFFFFF);
-        p.border = p.cardBorder = p.menuBorder = rgb(0xC9CED5); p.separator = rgb(0xDDE1E6);
-        p.fieldBorder = rgb(0xB5BEC8); p.canvasTop = rgb(0xDDE1E6); p.canvasBottom = rgb(0xF3F4F6);
+        p.appBar = rgb(0xE2EAF3); p.toolbar = rgb(0xFFFFFF); p.card = rgb(0xF6F9FC);
+        p.timeline = rgb(0xF5F8FC); p.field = p.menu = rgb(0xFFFFFF);
+        p.border = p.cardBorder = p.menuBorder = rgb(0xC4D0DD); p.separator = rgb(0xD9E2EC);
+        p.fieldBorder = rgb(0xB2C1D1); p.canvasTop = rgb(0xD8E3EF); p.canvasBottom = rgb(0xFAFCFE);
     } else if (id == QLatin1String("drafting")) {
         p.appBar = rgb(0xE3E1DC); p.toolbar = rgb(0xF5F4F0); p.card = rgb(0xFAF9F5);
         p.timeline = rgb(0xECEAE4); p.field = p.menu = rgb(0xFFFFFC);
         p.border = p.cardBorder = p.menuBorder = rgb(0xCCCAC2); p.separator = rgb(0xE0DED6);
         p.fieldBorder = rgb(0xB9B8AE); p.canvasTop = rgb(0xEEECE5); p.canvasBottom = rgb(0xFAF9F4);
     } else if (id == QLatin1String("graphite")) {
-        p.appBar = rgb(0x23262A); p.toolbar = rgb(0x2C3035); p.card = rgb(0x292D32);
-        p.timeline = rgb(0x23272B); p.field = rgb(0x202429); p.menu = rgb(0x2C3035);
-        p.border = p.cardBorder = p.menuBorder = rgb(0x474D55); p.separator = rgb(0x3C4249);
-        p.fieldBorder = rgb(0x58616B); p.canvasTop = rgb(0x353A40); p.canvasBottom = rgb(0x24282D);
+        p.appBar = rgb(0x1C232D); p.toolbar = rgb(0x2B3440); p.card = rgb(0x252D38);
+        p.timeline = rgb(0x222A34); p.field = rgb(0x19212B); p.menu = rgb(0x2B3440);
+        p.border = p.cardBorder = p.menuBorder = rgb(0x465362); p.separator = rgb(0x414D5C);
+        p.fieldBorder = rgb(0x526275); p.canvasTop = rgb(0x394654); p.canvasBottom = rgb(0x202730);
     } else {
         p.appBar = rgb(0x17191C); p.toolbar = rgb(0x202327); p.card = rgb(0x24272B);
         p.timeline = rgb(0x191C20); p.field = rgb(0x171A1E); p.menu = rgb(0x24272B);
@@ -153,7 +161,7 @@ Palette base(bool dk)
 
         p.canvasTop = rgb(0xE8ECF1);
         p.canvasBottom = rgb(0xFBFCFD);
-        p.bodyEdge = rgb(0x1A1D22);
+        p.bodyEdge = rgb(0x293443);
         p.windowBox = rgb(0x0B6BCB);
         p.crossingBox = rgb(0x2B7D3A);
         p.manipulator = rgb(0x0B6BCB);
@@ -201,9 +209,9 @@ Palette base(bool dk)
         p.iconInk = rgb(0x2E3A48);
         p.iconOutline = rgb(0x2E3A48);
         p.iconGuide = rgb(0x6F879C);
-        p.iconA1 = rgb(0xCBDDEA);
-        p.iconA2 = rgb(0x6D95B8);
-        p.iconA3 = rgb(0x3E678B);
+        p.iconA1 = rgb(0xB8E2FF);
+        p.iconA2 = rgb(0x459EE7);
+        p.iconA3 = rgb(0x1764A7);
         p.iconConstruct1 = rgb(0xF6D9A8);
         p.iconConstruct2 = rgb(0xE39B2E);
         p.iconConstruct3 = rgb(0xB06400);
@@ -287,9 +295,9 @@ Palette base(bool dk)
         p.iconInk = rgb(0xDCE3EA);
         p.iconOutline = rgb(0x14171B);
         p.iconGuide = rgb(0x8093A4);
-        p.iconA1 = rgb(0x87AFD0);
-        p.iconA2 = rgb(0x6D95B8);
-        p.iconA3 = rgb(0x416C93);
+        p.iconA1 = rgb(0xB6E1FF);
+        p.iconA2 = rgb(0x61B1F4);
+        p.iconA3 = rgb(0x2D7CBF);
         p.iconConstruct1 = rgb(0xC99A5A);
         p.iconConstruct2 = rgb(0xE39B2E);
         p.iconConstruct3 = rgb(0xF0A847);
@@ -312,6 +320,8 @@ Palette base(bool dk)
     p.iconUi = p.iconInk;
     p.iconDanger = p.danger;
     p.iconFinish = p.success;
+    p.agent = dk ? rgb(0xBF9AF3) : rgb(0x753BAE);
+    p.agentHighlight = dk ? rgb(0xF2DDFF) : rgb(0xAF70DF);
 
     // The selection and the hover (round 1's, SolidCraft's): the same blues in both modes, never the accent.
     p.selectFace = rgb(0x4C7FCB);
@@ -324,8 +334,8 @@ Palette base(bool dk)
     p.hoverFace = rgb(0x7FBFFF);
     p.referenceHover = rgb(0x4B81FD);
     p.referenceSelect = p.selectEdge;
-    p.previewAdd = rgb(0xF2B233, alphaOf(0.5));
-    p.previewCut = rgb(0xCC5A50, alphaOf(0.30));
+    p.previewCut = rgb(0xFF3636, alphaOf(0.48));
+    p.previewCutEdge = dk ? rgb(0xFF7668) : rgb(0xDC2325);
 
     // Paper is paper in either mode.
     p.paper = rgb(0xFFFFFF);
@@ -368,14 +378,14 @@ Palette base(bool dk)
     return p;
 }
 
-// Black or white (near-black / white), whichever stands better on `bg`.
+} // namespace
+
+// Choose whichever ink stands out more clearly on the fill.
 QColor inkOn(const QColor& bg)
 {
     const QColor white(255, 255, 255), ink = rgb(0x14181D);
     return contrast(white, bg) >= contrast(ink, bg) ? white : ink;
 }
-
-} // namespace
 
 QColor mixed(const QColor& a, const QColor& b, double t)
 {
@@ -473,7 +483,7 @@ Palette paletteFor(const ThemeChoice& c)
     p.bodyMid = dk ? body->midDark : body->midLight;
     p.bodyLo = dk ? body->loDark : body->loLight;
     if (body->id == QLatin1String("steel"))
-        p.modelBody = dk ? rgb(0x9A9FA6) : rgb(0xB4BAC2);
+        p.modelBody = dk ? rgb(0xA5B2C0) : rgb(0xB5C0CC);
     else
         p.modelBody = mixed(p.bodyHi, p.bodyMid, 0.45);
     const BodyColour& neutral = kBodies.front();
@@ -559,10 +569,10 @@ QString rgba(const QColor& c)
     return QStringLiteral("rgba(%1, %2, %3, %4)").arg(c.red()).arg(c.green()).arg(c.blue()).arg(c.alpha());
 }
 
-// The check mark of a ticked box, drawn once per ink (stylesheets take images by path).
-QString checkImage(const QColor& ink)
+// Small control marks, drawn once per ink (stylesheets take images by path).
+QString controlMark(const QString& name, const QColor& ink, const QPolygonF& points)
 {
-    const QString path = QDir::temp().filePath(QStringLiteral("cleancad-check-%1.png").arg(ink.name().mid(1)));
+    const QString path = QDir::temp().filePath(QStringLiteral("cleancad-%1-%2.png").arg(name, ink.name().mid(1)));
     if (QFile::exists(path))
         return path;
     QImage img(26, 26, QImage::Format_ARGB32);
@@ -570,7 +580,7 @@ QString checkImage(const QColor& ink)
     QPainter p(&img);
     p.setRenderHint(QPainter::Antialiasing);
     p.setPen(QPen(ink, 3.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    p.drawPolyline(QPolygonF({QPointF(6, 13.5), QPointF(11, 18.5), QPointF(20, 8)}));
+    p.drawPolyline(points);
     p.end();
     img.save(path);
     return path;
@@ -589,6 +599,8 @@ void setTheme(const ThemeChoice& choice)
     g_choice.mode = choice.mode;
     g_choice.profile = profileForMode(choice.profile, choice.mode);
     g_pal = paletteFor(g_choice);
+    if (const auto part = partColourOverride(g_choice.body); part.isValid())
+        g_pal.modelBody = part;
 }
 const ThemeChoice& currentTheme() { return g_choice; }
 
@@ -729,7 +741,7 @@ QMenu#ribbonMenu::item:selected, QMenu[ribbonMenu="true"]::item:selected { backg
 QMenu#ribbonMenu::icon, QMenu[ribbonMenu="true"]::icon { padding-left: 8px; }
 QMenu#ribbonMenu::separator, QMenu[ribbonMenu="true"]::separator { height: 1px; background: @separator; margin: 3px 0; }
 QMenu#ribbonMenu::right-arrow, QMenu[ribbonMenu="true"]::right-arrow { width: 8px; height: 8px; margin-right: 8px; }
-QToolButton { border: 1px solid transparent; border-radius: 2px; background: transparent; color: @text; }
+QToolButton { border: 1px solid transparent; border-radius: 4px; background: transparent; color: @text; }
 QToolButton:hover { background: @hover; border-color: @hover; }
 QToolButton:pressed, QToolButton:checked { background: @pressed; border-color: @pressedBorder; }
 QToolButton:disabled { color: @disabled; }
@@ -768,6 +780,8 @@ QPushButton:disabled { color: @disabled; }
 QPushButton:default { border-color: @accent; }
 QComboBox { background: @field; color: @text; border: 1px solid @fieldBorder; border-radius: 3px; padding: 2px 6px; }
 QComboBox:focus { border-color: @accent; }
+QComboBox::drop-down { width: 18px; border: none; background: transparent; }
+QComboBox::down-arrow { image: url(@CHEVRON); width: 13px; height: 13px; }
 QComboBox QAbstractItemView { background: @menu; color: @text; border: 1px solid @menuBorder; selection-background-color: @menuSelected; selection-color: @text; outline: none; }
 QHeaderView::section { background: @appBar; color: @caption; border: none; border-right: 1px solid @border; border-bottom: 1px solid @border; padding: 3px 6px; }
 QTableView, QListWidget, QListView, QTreeView { background: @field; color: @text; border: 1px solid @border; alternate-background-color: @toolbar; selection-background-color: @menuSelected; selection-color: @text; outline: none; }
@@ -783,7 +797,7 @@ QProgressBar::chunk { background: @accentFill; }
 QTabBar#docTabs { background: transparent; border: none; }
 QTabBar#docTabs::tab { background: @appBar; color: @caption; border: 1px solid @border; border-bottom: none; border-top-left-radius: 4px;
                        border-top-right-radius: 4px; padding: 6px 6px 6px 10px; margin-right: 2px; min-width: 130px; max-width: 230px; }
-QTabBar#docTabs::tab:selected { background: @toolbar; color: @text; font-weight: 600; }
+QTabBar#docTabs::tab:selected { background: @toolbar; color: @text; font-weight: 600; border-top: 2px solid @accent; padding-top: 5px; }
 QTabBar#docTabs::tab:hover:!selected { color: @text; }
 QTabBar#docTabs QToolButton { background: @appBar; border: none; }
 QToolButton[split="true"] { padding-right: 12px; }
@@ -797,31 +811,36 @@ QToolButton#userBadge { background: @fieldBorder; color: @text; border: none; bo
 QToolButton#userBadge:hover { background: @accentFill; color: @onAccent; }
 
 #ribbon { background: @toolbar; border-bottom: 1px solid @border; }
-#ribbonTabs { background: @toolbar; }
-QToolButton#ribbonTab { border: none; border-bottom: 2px solid transparent; border-radius: 0; padding: 3px 9px 2px 9px;
-                        font-size: 11px; font-weight: 600; letter-spacing: 0.4px; color: @caption; }
-QToolButton#ribbonTab:hover { color: @text; background: transparent; }
-QToolButton#ribbonTab:checked { color: @accentText; border-bottom: 2px solid @accent; background: transparent; }
+#ribbonTabs { background: @card; border-bottom: 1px solid @separator; }
+QToolButton#ribbonTab { border: none; border-bottom: 3px solid transparent; border-radius: 0; padding: 2px 12px 1px 12px;
+                        font-size: 12px; font-weight: 600; letter-spacing: 0.3px; color: @textDim; }
+QToolButton#ribbonTab:hover { color: @text; background: @hover; }
+QToolButton#ribbonTab:checked { color: @accentText; border-bottom: 3px solid @accent; background: @toolbar; }
 QToolButton#ribbonTabContext { border: none; border-top: 2px solid @accent; border-bottom: 2px solid @accent; border-radius: 0;
                                padding: 1px 11px 2px 11px; font-size: 11px; font-weight: 700; letter-spacing: 0.4px; color: @accentText;
                                background: transparent; }
-QToolButton#ribbonCaption { border: none; font-size: 11px; font-weight: 400; color: @caption; padding: 0 4px; }
-QToolButton#ribbonCaption:hover { color: @text; background: transparent; }
+QToolButton#ribbonCaption { border: none; font-size: 11px; font-weight: 600; color: @textDim; padding: 1px 5px; }
+QToolButton#ribbonCaption:hover { color: @accentText; background: @hover; }
 QToolButton#ribbonCaptionFinish { border: none; font-size: 10px; font-weight: 700; color: @successText; padding: 0 4px; }
 QToolButton#workspace { border: none; border-radius: 0; font-size: 12px; font-weight: 700; color: @text; padding-left: 8px; }
 QToolButton#workspace:hover { background: @hover; }
 QFrame#ribbonSeparator { color: @separator; background: @separator; border: none; margin: 8px 0 6px 0; }
+QScrollArea#ribbonScroll QScrollBar:horizontal { height: 5px; }
+QScrollArea#ribbonScroll QScrollBar::handle:horizontal { background: @border; border-radius: 2px; margin: 1px; }
+QScrollArea#ribbonScroll QScrollBar::handle:horizontal:hover { background: @accent; }
 
 #timeline { background: @timeline; border-top: 1px solid @border; }
 #timeline QScrollArea, #timeline QScrollArea > QWidget > QWidget { background: transparent; }
-#panelTitle { font-size: 11px; font-weight: 700; color: @caption; letter-spacing: 0.5px; }
+#panelTitle { font-size: 12px; font-weight: 600; color: @text; }
+#browserHeader { background: @toolbar; border-bottom: 1px solid @separator; }
 #panelSection { font-weight: 600; color: @text; margin-top: 4px; }
 #navSeparator { background: @separator; }
 QPushButton#finishButton { background: @success; color: @onSuccess; border: none; border-radius: 3px; padding: 6px; font-weight: 600; }
 QPushButton#finishButton:hover { background: @successHover; }
 )");
     const std::pair<const char*, QString> vars[] = {
-        {"@CHECK", checkImage(p.onAccent)},
+        {"@CHECK", controlMark("check", p.onAccent, {{6, 13.5}, {11, 18.5}, {20, 8}})},
+        {"@CHEVRON", controlMark("chevron", p.textDim, {{6, 10}, {13, 17}, {20, 10}})},
         {"@textDim", hex(p.textDim)}, {"@text", hex(p.text)}, {"@caption", hex(p.caption)}, {"@disabled", hex(p.disabled)},
         {"@appBar", hex(p.appBar)}, {"@toolbar", hex(p.toolbar)}, {"@border", hex(p.border)},
         {"@separator", hex(p.separator)}, {"@hoverBorder", hex(p.hoverBorder)}, {"@hover", hex(p.hover)},

@@ -101,22 +101,64 @@ SectionCells SectionCells::zonal(std::vector<SectionPlane> planes, const std::ve
     return c;
 }
 
+namespace {
+
+// Cut each physical plane once. Cutting a second time can slice the first cap's
+// triangles at roundoff-sized height differences, drawing their edges as contours.
+// Each analysis still addresses zones by its original plane order and orientation.
+struct SectionPlaneMap {
+    std::vector<size_t> bits;
+    size_t reversed = 0;
+
+    SectionPlaneMap(std::vector<SectionPlane>& unique, const std::vector<SectionPlane>& input)
+    {
+        for (const SectionPlane& p : input) {
+            const gp_Dir normal(p.normal[0], p.normal[1], p.normal[2]);
+            const gp_Pnt point(p.point[0], p.point[1], p.point[2]);
+            size_t i = 0;
+            for (; i < unique.size(); ++i) {
+                const SectionPlane& q = unique[i];
+                const gp_Dir axis(q.normal[0], q.normal[1], q.normal[2]);
+                if (!normal.IsParallel(axis, 1e-12))
+                    continue;
+                const gp_Vec delta(point, gp_Pnt(q.point[0], q.point[1], q.point[2]));
+                if (std::abs(delta.Dot(gp_Vec(axis))) > 1e-9)
+                    continue;
+                if (normal.Dot(axis) < 0)
+                    reversed |= size_t(1) << bits.size();
+                break;
+            }
+            if (i == unique.size())
+                unique.push_back(p);
+            bits.push_back(size_t(1) << i);
+        }
+    }
+
+    size_t originalCell(size_t cell) const
+    {
+        size_t original = reversed;
+        for (size_t i = 0; i < bits.size(); ++i)
+            if (cell & bits[i])
+                original ^= size_t(1) << i;
+        return original;
+    }
+};
+
+} // namespace
+
 bool SectionCells::add(const SectionCells& other)
 {
     if (other.empty())
         return true;
-    if (empty()) {
-        *this = other;
-        return true;
-    }
-    const size_t n = planes.size(), m = other.planes.size();
-    if (n + m > cc::kernel::kMaxSlicePlanes)
+    std::vector<SectionPlane> unique;
+    const SectionPlaneMap left(unique, planes);
+    const SectionPlaneMap right(unique, other.planes);
+    if (unique.size() > cc::kernel::kMaxSlicePlanes)
         return false;
-    std::vector<char> both(size_t(1) << (n + m));
-    const size_t low = (size_t(1) << n) - 1;
+    std::vector<char> both(size_t(1) << unique.size());
     for (size_t cell = 0; cell < both.size(); ++cell)
-        both[cell] = kept[cell & low] && other.kept[cell >> n];
-    planes.insert(planes.end(), other.planes.begin(), other.planes.end());
+        both[cell] = (empty() || kept[left.originalCell(cell)]) && other.kept[right.originalCell(cell)];
+    planes = std::move(unique);
     kept = std::move(both);
     return true;
 }
@@ -170,6 +212,8 @@ std::vector<SectionZone> sectionZones(const std::vector<SectionPlane>& planes, c
     std::vector<SectionZone> out;
     if (planes.empty() || planes.size() > cc::kernel::kMaxSlicePlanes)
         return out;
+    std::vector<SectionPlane> unique;
+    const SectionPlaneMap mapping(unique, planes);
     const size_t cells = size_t(1) << planes.size();
     // Each cell's volume and moment (and, for what doesn't close, its surface's area and moment).
     std::vector<double> volume(cells, 0), area(cells, 0);
@@ -181,7 +225,7 @@ std::vector<SectionZone> sectionZones(const std::vector<SectionPlane>& planes, c
         const auto& t = item.transform;
         // The planes in its coordinates: R^T (p - t), R^T n.
         std::vector<cc::kernel::SlicePlane> local;
-        for (const SectionPlane& p : planes) {
+        for (const SectionPlane& p : unique) {
             const double d[3] = {p.point[0] - t[3], p.point[1] - t[7], p.point[2] - t[11]};
             cc::kernel::SlicePlane q;
             for (int i = 0; i < 3; ++i) {
@@ -222,7 +266,7 @@ std::vector<SectionZone> sectionZones(const std::vector<SectionPlane>& planes, c
             }
             if (a <= 0 && std::abs(v) <= 0)
                 continue;
-            const uint32_t cell = piece.cell;
+            const size_t cell = mapping.originalCell(piece.cell);
             seen[cell] = 1;
             if (v > 0) {
                 const std::array<double, 3> c = toWorld({m[0] / v, m[1] / v, m[2] / v});

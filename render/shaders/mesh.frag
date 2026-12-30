@@ -24,11 +24,17 @@ vec3 heat(float t)
                    : mix(vec3(0.2, 0.8, 0.35), vec3(0.9, 0.2, 0.15), (t - 0.5) * 2.0);
 }
 
-// Satin-metal look close to Fusion's default: a headlight key, a soft sky fill, a broad specular.
+// Soft rectangular lights reflected by curved faces. The argument is the
+// distance across the light in units of its half-width.
+float softbox(float x)
+{
+    return 1.0 - smoothstep(0.15, 1.0, abs(x));
+}
+
 void main()
 {
     // Occluded tool previews use one flat wash, independent of surface orientation.
-    if (vAnalyse < -0.5) {
+    if (vAnalyse < -0.5 && vAnalyse > -1.5) {
         fragColor = vec4(vColor.rgb * vColor.a, vColor.a);
         return;
     }
@@ -38,14 +44,29 @@ void main()
     if (dot(n, v) < 0.0)
         n = -n;  // back faces of open shells still shade sensibly
 
+    float facing = clamp(dot(n, v), 0.0, 1.0);
+
+    // Keep the operation hue on faces turned away from the key. A brighter,
+    // denser rim describes round tools even in the shaded view without edges.
+    if (vAnalyse < -1.5) {
+        vec3 reflection = reflect(-v, n);
+        float strip = softbox((reflection.x + 0.67) / 0.36);
+        float grazing = (1.0 - facing) * (1.0 - facing);
+        float sky = 0.5 + 0.5 * n.y;
+        float sheen = 0.14 * strip + 0.23 * grazing;
+        vec3 tint = mix(vColor.rgb * (0.91 + 0.09 * sky), vec3(1.0), sheen);
+        float alpha = min(1.0, vColor.a + 0.17 * grazing + 0.08 * sky);
+        fragColor = vec4(tint * alpha, alpha);
+        return;
+    }
+
     vec3 keyDir = normalize(v + vec3(-0.35, 0.45, 0.0));
     float key = max(dot(n, keyDir), 0.0);
     float fill = 0.5 + 0.5 * n.y;  // view-space up = sky
-    vec3 h = normalize(keyDir + v);
-    float spec = pow(max(dot(n, h), 0.0), 48.0) * 0.35;
-    float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.12;
-
-    vec3 c = vColor.rgb * (0.18 + 0.62 * key + 0.22 * fill) + vec3(spec + rim);
+    // Matte base coat. Broad diffuse light describes fillets without reflected studio
+    // strips. Materials with a specified finish are shaded separately in image.frag.
+    float diffuse = 0.40 + 0.40 * key + 0.19 * fill + 0.08 * facing;
+    vec3 c = vColor.rgb * min(diffuse, 1.0);
 
     int mode = int(frame.analysis.x + 0.5);
     if (mode > 0 && vAnalyse > 0.5) {

@@ -6,6 +6,9 @@
 
 #include <BRep_Builder.hxx>
 #include <BinTools.hxx>
+#include <NCollection_Map.hxx>
+#include <TopExp_Explorer.hxx>
+#include <TopTools_ShapeMapHasher.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Compound.hxx>
 #include <TopoDS_Iterator.hxx>
@@ -455,7 +458,7 @@ std::optional<StateText> writeState(const RegenResult& r)
         Json records = Json::array();
         for (size_t i = 0; i <= end->index; ++i)
             records.push_back(recordJson(r.records[i]));
-        Json j{{"version", kStateVersion},
+        Json j{{"version", kStateVersion}, {"midline_regions", true}, {"clean_profile_boundaries", true},
                {"keys", 2},   // (kStateKeys: Regen.cpp featureKey's kind)
                {"key", std::to_string(end->key)},
                {"index", end->index},
@@ -494,6 +497,14 @@ std::optional<SavedState> readState(const std::string& json, const std::string& 
         const Json j = Json::parse(json);
         if (j.value("version", 0) != kStateVersion)
             return std::nullopt;
+        // Old caches kept a closed region whole across midlines. Rebuild
+        // just the documents affected by that change from their definition.
+        if (!j.value("midline_regions", false))
+            for (const auto& sketch : j.at("sketches"))
+                if (sketch.contains("solved"))
+                    for (const auto& curve : sketch.at("solved").at("curves"))
+                        if (curve.value("mid", false))
+                            return std::nullopt;
         const ShapesIn shapes(bytes);
         const NamesIn names(j.at("names"), shapes);
         auto s = std::make_shared<ModelState>();
@@ -518,6 +529,19 @@ std::optional<SavedState> readState(const std::string& json, const std::string& 
         }
         for (const auto& [id, g] : j.at("sketches").items())
             s->sketches[id] = sketchGeometryFrom(g, shapes, names);
+        // Old planar profiles could traverse an internal cut in both
+        // directions. Rebuild affected designs, retaining other saved caches.
+        if (!j.value("clean_profile_boundaries", false)) {
+            for (const auto& [id, sketch] : s->sketches)
+                for (const auto& profile : sketch->profiles) {
+                    NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher> seen;
+                    for (TopExp_Explorer ex(profile.face, TopAbs_EDGE); ex.More(); ex.Next()) {
+                        const auto& e = ex.Current();
+                        if (e.Orientation() == TopAbs_INTERNAL || e.Orientation() == TopAbs_EXTERNAL || !seen.Add(e))
+                            return std::nullopt;
+                    }
+                }
+        }
         for (const auto& [id, d] : j.at("planes").items())
             s->planes[id] = Datum{d.at("id").get<std::string>(), ax3(d.at("frame"))};
         for (const auto& [id, a] : j.at("axes").items())

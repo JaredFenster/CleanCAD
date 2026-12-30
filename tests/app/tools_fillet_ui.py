@@ -88,6 +88,9 @@ def run():
     check("compact: 1 selected", "1 selected" in (text("command:edges_faces") or ""), text("command:edges_faces"))
     check("folded: no rows till the arrow's clicked", not cc.app.visible_widget("command:remove_edges_0"))
     check("the radius arrow", st.get("arrow") is not None and st.get("frame") is not None, st)
+    if st.get("arrow"):
+        x, y, x2, y2 = st["arrow"]
+        check("a compact, legible radius arrow in isometric view", abs(math.hypot(x2-x, y2-y) - 43) < 1, st["arrow"])
     cc.app.grab_panel("command:panel", os.path.join(SHOTS, "tools_fillet_panel.png"))
     cc.app.screenshot(os.path.join(SHOTS, "tools_fillet_arrow.png"))
     # Dragged in past nothing: never below one step.
@@ -107,9 +110,24 @@ def run():
     cc.app.set_widget("command:value_box", "3")
     cc.app.wait(1200)
     check("put right: the problem goes", not (text("command:problem") or "").strip(), text("command:problem"))
+    def sample_fillet(name):
+        cc.app.mouse("move", 3, 3)
+        cc.app.wait(80)
+        path = os.path.join(SHOTS, name + ".png")
+        cc.app.screenshot(path)
+        w, h = cc.app.view_size()
+        # Stay clear of the selected edge drawn along the middle of the round.
+        t = math.radians(18)
+        rounded = (8, 3 - 3*math.cos(t), 17 + 3*math.sin(t))
+        return [cc.app.image_pixel(path, x/w, y/h) for x, y in
+                (cc.app.project(rounded), cc.app.project((8, 0, 10)))]
+    preview = sample_fillet("fillet_preview")
     cc.app.key("Return")
     cc.app.wait(1200)
     check("OK: rounded", len(d.timeline()) == 3, d.timeline())
+    finished = sample_fillet("fillet_finished")
+    check("fillet preview matches finished shading",
+          all(abs(a-b) < 6 for p, q in zip(preview, finished) for a, b in zip(p, q)), (preview, finished))
     cc.app.mouse("double", 20 + 30 * 2, 18, widget="timeline")
     cc.app.wait(800)
     check("edited: Edit Fillet", state().get("title") == "Edit Fillet", state().get("title"))

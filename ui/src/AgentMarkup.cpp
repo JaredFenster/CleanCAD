@@ -191,7 +191,7 @@ public:
     QImage image;
     Json strokes = Json::array();
     QString mode = "pen";
-    QColor color = QColor("#de563f");
+    QColor color = theme::kMarkupRed;
     std::function<void()> changed;
     cc::render::Scene scene;
     cc::render::Camera camera;
@@ -308,7 +308,8 @@ AgentMarkupDialog::AgentMarkupDialog(AgentMarkupStore* store, Json context, QIma
         b->setObjectName("markup:" + QString(mode)); b->setCheckable(true); b->setChecked(QString(mode) == "pen"); group->addButton(b); tools->addWidget(b);
         connect(b, &QToolButton::clicked, this, [this, mode] { m_canvas->mode = mode; });
     }
-    for (const auto& [name, color] : std::vector<std::pair<QString, QColor>>{{"Red", QColor("#de563f")}, {"Blue", QColor("#3486d8")}, {"Yellow", QColor("#e4ba3b")}}) {
+    for (const auto& [name, color] : std::vector<std::pair<QString, QColor>>{
+             {"Red", theme::kMarkupRed}, {"Blue", theme::kMarkupBlue}, {"Yellow", theme::kMarkupYellow}}) {
         auto* b = new QToolButton(this); b->setText(name); b->setObjectName("markup:color_" + name.toLower()); b->setToolTip(name + tr(" ink")); tools->addWidget(b);
         connect(b, &QToolButton::clicked, this, [this, color] { m_canvas->color = color; });
     }

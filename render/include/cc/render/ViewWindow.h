@@ -114,6 +114,7 @@ public:
         QColor selectFace{76, 127, 203}, selectEdge{0, 127, 255}, selectRim{127, 191, 255}, bodySelected{110, 170, 235};   // colour-ok: renderer default
         QColor hoverEdge{0, 0, 0}, hoverHalo{203, 203, 203};   // colour-ok: renderer default
         int hoverLift = 40;
+        QColor previewCut, previewCutEdge;
         QColor referenceHover{75, 129, 253}, referenceSelect{0, 127, 255};   // colour-ok: renderer default
         QColor edge{26, 29, 34}, windowBox{11, 107, 203}, crossingBox{43, 125, 58};   // colour-ok: renderer default
         QColor orbitPivot{34, 160, 58}, orbitPivotRim{255, 255, 255};   // colour-ok: renderer default (the orbit's pivot marker)
@@ -254,6 +255,9 @@ public:
     // Some of it moved where it stands (joint glyphs riding a live drag): edited in place, drawn and picked anew; its box is
     // kept (nothing else is sent again).
     void editReference(const std::function<void(Reference&)>& edit);
+    void addBoxItems(const SelectionBox& box, std::vector<SelectionItem>& selection) const;
+    std::vector<std::string> boxReferences(const SelectionBox& box) const;
+    std::vector<SelectionItem> boxItems(const SelectionBox& box, const SelectionFilter& filter) const;
     const Reference& reference() const { return m_reference; }
     // Pictures in the model's space: a texture and triangles (x, y, z, u, v). Kept by id; an image unchanged isn't sent again.
     void setImages(std::vector<ModelImage> images);
@@ -541,6 +545,7 @@ private:
     std::function<void(QPointF)> m_bodyDragMove;
     std::function<void()> m_bodyDragEnd;
     bool m_boxing = false;
+    bool m_toolBox = false;
     SelectMode m_selectMode = SelectMode::Window;
     QPolygonF m_lasso;        // logical pixels
     QPointF m_paintLast;

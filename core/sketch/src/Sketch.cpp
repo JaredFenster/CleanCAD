@@ -69,7 +69,9 @@ Sketch::Sketch()
 
 bool Sketch::isBuiltin(const std::string& id) const
 {
-    return id == kOrigin || id == kAxisX || id == kAxisY || id == kAxisXEnd || id == kAxisYEnd;
+    // Implicit support geometry participates in equations but has no visible
+    // sketch entities of its own. Its edges belong to the supporting body.
+    return id.rfind("__support_", 0) == 0 || id == kOrigin || id == kAxisX || id == kAxisY || id == kAxisXEnd || id == kAxisYEnd;
 }
 
 void Sketch::reindex()
@@ -182,6 +184,8 @@ double measure(const Sketch& s, const Dimension& d)
                 const V la = pos(s, l.a), u = pos(s, l.b) - la, p = centre(other);
                 const double len = norm(u);
                 const double across = len > 0 ? std::abs(cross(u, p - la)) / len : norm(p - la);
+                if (d.side == Dimension::OutsideSpan)
+                    return across + rad(other);
                 const double out = across - rad(other);
                 return d.edge == 2 && (d.side < 0 || (d.side == 0 && out < 0)) ? -out : out;
             }
@@ -191,6 +195,8 @@ double measure(const Sketch& s, const Dimension& d)
             const double ra = rad(a), rb = rad(b);
             if (d.edge != 2)
                 return dist;
+            if (d.side == Dimension::OutsideSpan)
+                return std::abs(dist) + ra + rb;
             const int side = d.side != 0 ? d.side
                              : std::abs(dist) >= ra + rb ? 1
                              : d.orient == Orientation::Aligned && isRound(a) && isRound(b) && std::abs(dist) <= std::abs(ra - rb) ? -2
@@ -607,6 +613,25 @@ std::optional<ConstraintType> constraintTypeFromName(const std::string& name)
             return t;
     return std::nullopt;
 }
+std::vector<std::string> relationKey(ConstraintType type, std::vector<std::string> refs, int half)
+{
+    if (refs.empty() || type == ConstraintType::Pierce || type == ConstraintType::Translated ||
+        type == ConstraintType::Rotated)
+        return {};
+    // Symmetry's axis stays last. The two objects can be picked in either order.
+    if (type == ConstraintType::Symmetric) {
+        if (refs.size() != 3)
+            return {};
+        if (refs[1] < refs[0])
+            std::swap(refs[0], refs[1]);
+        refs.push_back(std::to_string(half));
+    } else {
+        std::sort(refs.begin(), refs.end());
+    }
+    refs.push_back(constraintTypeName(type));
+    return refs;
+}
+
 const char* constraintTypeName(ConstraintType t)
 {
     for (const auto& [tt, n] : kConstraintNames)

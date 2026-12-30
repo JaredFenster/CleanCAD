@@ -95,8 +95,15 @@ void CanvasPanel::updateDockInset(cc::render::Viewport* canvas, const CanvasPane
     canvas->setProperty("dockInset", inset);
     canvas->setProperty("dockLeftInset", left);
     canvas->setProperty("commandDockVisible", commandShown);
-    if (canvas->view())
-        canvas->view()->requestUpdate();
+    if (auto* view = canvas->view()) {
+        // The browser overlays the render surface. When it is folded up,
+        // only its title bar obscures the viewport unless a tool fills the dock.
+        const bool headerOnly = canvas->property("browserCollapsed").toBool() &&
+                                !(commandShown && theme::interfaceOptions().propertiesLeft);
+        view->setProperty("sketchLeftDock", QSize(left, headerOnly ? canvas->property("browserContentHeight").toInt() : -1));
+        view->setProperty("sketchRightDock", inset);
+        view->requestUpdate();
+    }
 }
 
 void CanvasPanel::refreshLayout(cc::render::Viewport* canvas)
@@ -113,7 +120,7 @@ int browserDockHeight(cc::render::Viewport* canvas)
 {
     const int height = canvas->activeRect().height();
     const int content = canvas->property("browserContentHeight").toInt();
-    if (content > 0 && content <= 30) return std::min(30, height);
+    if (canvas->property("browserCollapsed").toBool()) return std::min(content, height);
     if (theme::interfaceOptions().propertiesLeft && canvas->property("commandDockVisible").toBool())
         return std::min(std::max(100, content), std::max(30, int(height * 0.38)));
     return height;
@@ -1204,8 +1211,8 @@ void SketchPalette::setLinetypeActions(QAction* construction, QAction* midline)
 
 namespace cc::ui {
 
-// SolidWorks' PropertyManager: a pane against the view's right edge, its full height. At the top the command's icon and
-// name, and a green check (OK) and a red cross (Cancel) under them; below, its fields in framed groups (the Advanced
+// Command properties appear below the browser or at the right edge. At the top are the command's icon,
+// name and actions. Below are its fields in groups (the Advanced
 // options in one of their own, folded), scrolled when they're more than fits. A field that takes picks is a box listing
 // them, a row each with an x that takes it out; the box taking the clicks is framed in the accent.
 CommandPanel::CommandPanel(cc::render::Viewport* canvas, const QString& title) : CanvasPanel(canvas, Anchor::Dock, QPoint(0, 0), false)
@@ -1250,7 +1257,7 @@ CommandPanel::CommandPanel(cc::render::Viewport* canvas, const QString& title) :
     titleRow->addWidget(m_title, 1);
     hv->addLayout(titleRow);
     auto* buttons = new QHBoxLayout;
-    buttons->setSpacing(4);
+    buttons->setSpacing(8);
     m_ok = new QPushButton(tr("OK"), head);
     m_ok->setObjectName("command:ok");
     m_ok->setProperty("pmTop", "ok");
@@ -1260,7 +1267,7 @@ CommandPanel::CommandPanel(cc::render::Viewport* canvas, const QString& title) :
     m_cancel->setProperty("pmTop", "cancel");
     m_cancel->setToolTip(tr("Cancel (Esc)"));
     for (QPushButton* b : {m_ok, m_cancel}) {
-        b->setFixedSize(66, 26);
+        b->setFixedSize(80, 28);
         b->setCursor(Qt::PointingHandCursor);
         b->setFocusPolicy(Qt::NoFocus);
         b->hide();
@@ -1305,20 +1312,23 @@ void CommandPanel::applyStyle()
     const auto& pal = theme::pal();
     const bool dk = theme::dark();
     const QColor group = dk ? theme::mixed(pal.card, pal.field, 0.35) : theme::mixed(pal.card, pal.field, 0.55);
-    const QColor head = dk ? theme::mixed(pal.card, pal.appBar, 0.5) : theme::mixed(pal.card, pal.toolbar, 0.5);
+    const QColor head = pal.toolbar;
     const QColor active = theme::mixed(pal.field, pal.accent, dk ? 0.22 : 0.10);
     const QColor hover = theme::mixed(pal.field, pal.accent, dk ? 0.14 : 0.06);
     setStyleSheet(QStringLiteral(
-        "QWidget[pmHeader=\"true\"] { background: %1; border-bottom: 1px solid %2; }"
-        "QLabel#panelTitle { font-size: 13px; font-weight: 600; color: %3; }"
-        "QPushButton[pmTop=\"ok\"], QPushButton[pmTop=\"cancel\"] { font-size: 12px; border: 1px solid %2; border-radius: 2px; background: %4; padding: 0px; }"
-        "QPushButton[pmTop=\"ok\"] { color: @ok; } QPushButton[pmTop=\"cancel\"] { color: @cancel; }"
-        "QPushButton[pmTop=\"ok\"]:hover, QPushButton[pmTop=\"cancel\"]:hover { border-color: %5; background: %6; }"
+        "QWidget[pmHeader=\"true\"] { background: %1; border-top: 2px solid %5; border-bottom: 1px solid %2; }"
+        "QLabel#panelTitle { font-size: 14px; font-weight: 600; color: %3; letter-spacing: 0px; }"
+        "QPushButton[pmTop] { font-size: 12px; font-weight: 600; border-radius: 4px; padding: 0px; }"
+        "QPushButton[pmTop=\"ok\"] { color: @onOk; background: @ok; border: none; }"
+        "QPushButton[pmTop=\"ok\"]:hover { background: @hoverOk; }"
+        "QPushButton[pmTop=\"ok\"]:disabled { color: %9; background: %2; }"
+        "QPushButton[pmTop=\"cancel\"] { color: %3; background: %4; border: 1px solid %10; }"
+        "QPushButton[pmTop=\"cancel\"]:hover { border-color: %5; background: %6; }"
         "QScrollArea[pmScroll=\"true\"], QWidget[pmScroll=\"true\"] { background: %7; }"
         "QFrame[pmGroup=\"true\"] { background: %8; border: none; border-bottom: 1px solid %2; border-radius: 0; }"
         "QToolButton[pmSection=\"true\"] { border: none; background: transparent; padding: 2px 0px; font-weight: 600; color: %3; }"
         "QLabel { color: %3; background: transparent; }"
-        "QLabel[pmCaption=\"true\"] { color: %9; font-size: 11px; }"
+        "QLabel[pmCaption=\"true\"] { color: %9; font-size: 12px; font-weight: 600; }"
         // (Every control one height, SolidCraft's card: 26 px with its frame.)
         "QLineEdit, QSpinBox, QComboBox { background: %4; border: 1px solid %10; border-radius: 3px; padding: 2px 6px; min-height: 20px; color: %3; }"
         "QLineEdit:focus, QSpinBox:focus, QComboBox:focus { border-color: %5; }"
@@ -1341,7 +1351,9 @@ void CommandPanel::applyStyle()
                            theme::mixed(pal.field, pal.accent, 0.12).name(), pal.card.name(), group.name(), pal.textDim.name(),
                            pal.fieldBorder.name(), active.name())
                       .arg(hover.name())
-                      .replace(QStringLiteral("@ok"), dk ? theme::ensureContrast(pal.success, pal.field, 4.5).name() : pal.success.name())
+                      .replace(QStringLiteral("@onOk"), pal.onSuccess.name())
+                      .replace(QStringLiteral("@ok"), pal.success.name())
+                      .replace(QStringLiteral("@hoverOk"), pal.success.darker(115).name())
                       .replace(QStringLiteral("@cancel"), pal.danger.name()));
 }
 

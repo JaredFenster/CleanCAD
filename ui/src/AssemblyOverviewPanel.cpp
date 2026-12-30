@@ -1,5 +1,6 @@
 #include "cc/ui/AssemblyOverviewPanel.h"
 #include "cc/ui/MainWindow.h"
+#include "cc/ui/Theme.h"
 #include "cc/doc/AssemblyOverview.h"
 #include <QDialog>
 #include <QTreeWidget>
@@ -74,7 +75,7 @@ class AssemblyOverviewDialog final : public QDialog {
                 for (const auto& ref : row["used_by"]) uses += "\n" + QString::fromStdString(ref.value("owner", std::string()) + " · " + ref.value("name", std::string()) + " · " + ref.value("state", std::string()));
                 if (row.contains("error")) uses += "\n" + QString::fromStdString(row["error"]);
                 for (int column = 0; column < 5; ++column) item->setToolTip(column, uses);
-                if (row["agent"].is_object()) item->setForeground(1, QColor("#a58bd4"));
+                if (row["agent"].is_object()) item->setForeground(1, theme::pal().agent);
                 if (!chosen.isEmpty() && path == chosen) list->setCurrentItem(item);
             }
         }

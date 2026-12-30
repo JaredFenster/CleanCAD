@@ -468,7 +468,8 @@ QWidget* KeyBindings::control(const QString& scope, const QString& object) const
         // Button grids use a hidden QComboBox as their model. Its parent, rather than that combo, is visible.
         if (!widget->isVisible() && !(qobject_cast<QComboBox*>(widget) && widget->parentWidget() && widget->parentWidget()->isVisible()))
             continue;
-        if (widget->window() != m_window && widget->window() != QApplication::activeWindow()) continue;
+        if (widget->window() != m_window && widget->window() != QApplication::activeWindow() &&
+            widget->window() != QApplication::activeModalWidget()) continue;
         if (QWidget* modal = QApplication::activeModalWidget(); modal && widget->window() != modal) continue;
         return widget;
     }
@@ -888,7 +889,14 @@ bool KeyBindings::eventFilter(QObject* receiver, QEvent* event)
     if (event->type() == QEvent::Show || event->type() == QEvent::ChildPolished || event->type() == QEvent::ActionAdded)
         scheduleDiscover();
     if (event->type() != QEvent::ShortcutOverride && event->type() != QEvent::KeyPress) return false;
-    if (m_running || !m_window || (m_host.inputAllowed && !m_host.inputAllowed(event))) return false;
+    if (!m_window) return false;
+    // A pending move can interrupt another shortcut or a script. While it
+    // waits only the active prompt's own buttons may handle shortcuts.
+    QWidget* prompt = QApplication::activeModalWidget();
+    const bool answering = prompt && prompt->parentWidget() == m_window &&
+        prompt->property("keybindScope").toString() == "window/capture_position" &&
+        (receiver == prompt || prompt->isAncestorOf(qobject_cast<QWidget*>(receiver)));
+    if (!answering && (m_running || (m_host.inputAllowed && !m_host.inputAllowed(event)))) return false;
     if (receiver != m_host.view && !receiver->isWidgetType()) return false;
     if (qApp->property("spaceMouseActive").toBool()) return false;
     discoverPanelKeys();
@@ -900,7 +908,7 @@ bool KeyBindings::eventFilter(QObject* receiver, QEvent* event)
     const int combined = key->key() | int(key->modifiers() & ~Qt::KeyboardModifiers(Qt::KeypadModifier));
     const QKeySequence stroke(combined);
     if (typing(receiver, stroke)) { clearChord(); return false; }
-    if (QWidget* modal = QApplication::activeModalWidget(); modal && modal != m_window && !modal->isAncestorOf(qobject_cast<QWidget*>(receiver))) return false;
+    if (QWidget* modal = QApplication::activeModalWidget(); modal && modal != m_window && receiver != modal && !modal->isAncestorOf(qobject_cast<QWidget*>(receiver))) return false;
     if (QApplication::activePopupWidget()) return false;
     QList<int> sequence = m_chord;
     if (sequence.size() == 4) sequence.clear();

@@ -1453,8 +1453,8 @@ class Sketch:
         return self._edit("Infinite line", patch={str(curve): {"infinite": bool(on), "construction": True}})
 
     def midline(self, curve, on=True):
-        """A line made a midline (Fusion's centerline): construction, drawn dash-dot, and it closes a profile that's open
-        without it (a half section and its axis, for a revolve). It never splits a region the other curves close."""
+        """A dash-dot axis that can close an open section or divide a closed profile.
+        Use construction() for a guide that does not divide regions."""
         return self._edit("Midline", patch={str(curve): {"centerline": bool(on)}})
 
     def clear(self):
@@ -3729,7 +3729,7 @@ class Design:
              tap="simple", size=None, fit="normal", extent="distance", tip="angle", tip_angle=None,
              cbore_diameter=None, cbore_depth=None, csink_diameter=None, csink_angle=None,
              thread_depth=None, modeled=False, face=None, at=None, flip=False, bodies=None,
-             references=None, after=None, preview=False):
+             references=None, after=None, preview=False, to=None):
         """Holes (Fusion's Hole) at sketch points (points: ids, default all the sketch's lone
         points) or on a face at points (face=, at=[(x, y, z), ...]), into the material.
 
@@ -3739,11 +3739,18 @@ class Design:
 
         type: simple | counterbore | countersink;  tap: simple | clearance | tapped
         size: 'M6' (ISO metric; clearance diameters by fit close | normal | loose, tap drills,
-              counterbores for socket head screws);  extent: distance (depth) | all
+              counterbores for socket head screws)
+        extent: distance (depth) | all | next (through the first wall at each centre)
+        to=face, vertex, plane or datum point sets a linked depth. Both next and to end at the surface.
         tip: angle (tip_angle, 118 deg) | flat;  tapped holes get a cosmetic thread
         (modeled=True cuts it)"""
         data = {"type": type, "tap": tap, "extent": extent, "tip": tip, "fit": fit,
                 "modeled": bool(modeled), "flip": bool(flip)}
+        if to is not None:
+            data["extent"] = "to"
+            data["to"] = self._target(to)
+        if data["extent"] != "distance":
+            depth = None
         if sketch is not None:
             data["sketch"] = self._ref(sketch)
             if points is not None:
@@ -4612,6 +4619,15 @@ class Design:
                 data[k] = self._val(k, v)
         before = self._state() if self.__dict__.get("_batch") is None else None
         depth = self._doc.undo_depth
+        if ("to" in fields or "extent" in fields) and self._feature(feature)["type"] == "hole":
+            if fields.get("to") is not None:
+                data["to"] = self._target(fields["to"])
+                data["extent"] = "to"
+            if "extent" in data:
+                if data["extent"] != "to":
+                    data["to"] = None
+                if data["extent"] != "distance":
+                    data["depth"] = None
         r = self._op("feature.edit", feature=self._ref(feature), data=data)
         return self._settle(r, before, depth, "edit")
 

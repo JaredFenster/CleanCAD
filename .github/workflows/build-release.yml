@@ -110,6 +110,13 @@ jobs:
         run: python -m unittest discover -s tests -p test_spacemouse_logitech.py
       - name: Python and headless UI checks
         run: python scripts/test.py --build-dir build/release --tests test_app_updater test_release_updates test_joint_lock test_assembly_files test_agent_markup_restart test_projected_curve test_engineering_tools test_pierce test_guided_loft test_curve_controls test_surface_appearance test_weldment_mold test_loft_network test_surface_identity app_update_ui keybindings_ui assembly_browser_ui cut_preview_ui sketch_orientation_ui spacemouse_ui agent_markup_ui workspace_docking_ui workspace_agents_ui projected_curve_ui engineering_tools_ui pierce_ui curve_controls_ui loft_chains_ui selection_boxes_ui surface_appearance_ui surface_identity_ui weldment_ui automation_ui activity_ui --output build/validation/desktop --timeout 180
+      - name: Sketch and feature regressions
+        run: >-
+          python scripts/test.py --build-dir build/release --output build/validation/modeling --timeout 180 --tests
+          test_fillet_groups test_hole_extents test_junction_fillet test_midline_profiles
+          test_sketch_solver test_sketch_policy test_sketch_tools sketch_similar_ui sketch_workflow_ui
+          slot_snap_ui sketch_support_ui sketch_clipboard_ui sketch_group_drag_ui
+          dimension_placement_ui hole_depth_ui tangent_span_ui
       - name: Package and verify portable runtime
         run: python scripts/package_release.py --build build/release --output build/downloads --revision ${{ github.sha }}
       - name: Material API and mesh-cache regressions

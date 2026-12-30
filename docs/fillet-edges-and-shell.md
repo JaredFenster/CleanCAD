@@ -3,8 +3,10 @@
 The viewport used to hide an edge whenever two adjacent B-spline faces had nearly
 matching normals. That also hid the outlines of spline fillets. Tessellation now
 checks both normals and the world-space curvature tensor. Tangent fillet boundaries
-and shallow creases remain visible; smooth subdivisions remain hidden. Mirrored
-faces use the same rule. Mesh format 6 invalidates old individual meshes and packs.
+and shallow creases remain visible. Smooth subdivisions remain hidden. Mirrored
+faces use the same rule. A closed ring shared by distinct faces stays visible and
+selectable even when the two faces have matching curvature. The closing seam of
+a single cylinder stays hidden.
 
 A closed, valid solid is not necessarily supported by the offset algorithm. OCCT
 rejects faces whose underlying spline has internal C0 knots, even when the solid

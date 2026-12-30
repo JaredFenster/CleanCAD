@@ -357,6 +357,12 @@ void CurvatureCombTool::cursorMoved(QPointF at)
 {
     m_host.viewport->view()->hoverAt(at);
 }
+void CurvatureCombTool::selectBox(const cc::render::SelectionBox& box)
+{
+    m_host.viewport->view()->addBoxItems(box, m_picks);
+    rebuild();
+}
+
 bool CurvatureCombTool::mouseRelease(QMouseEvent* e)
 {
     if (e->button() != Qt::LeftButton || !m_pressed)
@@ -482,6 +488,12 @@ void MassTool::cursorMoved(QPointF at)
 {
     m_host.viewport->view()->hoverAt(at);
 }
+void MassTool::selectBox(const cc::render::SelectionBox& box)
+{
+    m_host.viewport->view()->addBoxItems(box, m_picks);
+    update();
+}
+
 bool MassTool::mouseRelease(QMouseEvent* e)
 {
     if (e->button() != Qt::LeftButton || !m_pressed)
@@ -891,6 +903,12 @@ void MaterialTool::cursorMoved(QPointF at)
 {
     m_host.viewport->view()->hoverAt(at);
 }
+void MaterialTool::selectBox(const cc::render::SelectionBox& box)
+{
+    m_host.viewport->view()->addBoxItems(box, m_picks);
+    updatePicks();
+}
+
 bool MaterialTool::mouseRelease(QMouseEvent* e)
 {
     if (e->button() != Qt::LeftButton || !m_pressed)

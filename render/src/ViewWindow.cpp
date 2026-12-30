@@ -1717,7 +1717,7 @@ void ViewWindow::regroupBatches()
     const auto eligible = [&](uint32_t i) {
         const SceneObject& o = objects[i];
         const auto& m = base(i);
-        return o.visible && m && !m->empty() && o.opacity >= 0.999f && !o.onTop && o.shownBy.empty();
+        return o.visible && m && !m->empty() && o.opacity >= 0.999f && o.overlay == SceneOverlay::None && o.shownBy.empty();
     };
     const auto mix = [](size_t h, size_t v) { return h ^ (v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2)); };
     // A mesh placed many times (a screw) stays instanced (a draw for all its copies); one placed once or twice is batched.
@@ -2092,7 +2092,7 @@ void ViewWindow::recordFrame(QRhiCommandBuffer* cb, QRhiRenderTarget* rt, QRhiRe
         // bodies, see-through, hidden, a close-up's finer mesh) on their own, as unbatched objects are.
         const auto asSent = [&](const Batch& b, uint32_t k) {
             const SceneObject& o = objects[b.members[k]];
-            return o.visible && o.mesh == b.meshes[k] && o.opacity >= 0.999f && !o.onTop && o.transform == b.transform &&
+            return o.visible && o.mesh == b.meshes[k] && o.opacity >= 0.999f && o.overlay == SceneOverlay::None && o.transform == b.transform &&
                    !(hoveredBody && *hoveredBody == o.id);
         };
         const auto extend = [](std::vector<std::pair<uint32_t, uint32_t>>& runs, uint32_t k) {
@@ -2170,7 +2170,7 @@ void ViewWindow::recordFrame(QRhiCommandBuffer* cb, QRhiRenderTarget* rt, QRhiRe
             continue;
         const QVector3D c(0.5f * (wb.lo.x + wb.hi.x), 0.5f * (wb.lo.y + wb.hi.y), 0.5f * (wb.lo.z + wb.hi.z));
         const float depth = QVector3D::dotProduct(c - eye, fwd);
-        if (o.onTop) {
+        if (o.overlay != SceneOverlay::None) {
             onTop.push_back({o.mesh.get(), depth, uint32_t(i)});
             continue;
         }
@@ -2201,9 +2201,11 @@ void ViewWindow::recordFrame(QRhiCommandBuffer* cb, QRhiRenderTarget* rt, QRhiRe
     // never reads as selected).
     const int lift = m_style.hoverLift;
     auto lifted = [lift](float out[4], const QColor& base) {
-        out[0] = float(std::min(255, base.red() + lift)) / 255.f;
-        out[1] = float(std::min(255, base.green() + lift)) / 255.f;
-        out[2] = float(std::min(255, base.blue() + lift)) / 255.f;
+        // Let the framebuffer clamp after lighting. Clipping the lightest channels here
+        // makes a cream face hover grey and loses most of the highlight on shaded sides.
+        out[0] = float(base.red() + lift) / 255.f;
+        out[1] = float(base.green() + lift) / 255.f;
+        out[2] = float(base.blue() + lift) / 255.f;
         out[3] = 1.f;
     };
     const float bodySel[4] = {float(m_style.bodySelected.redF()), float(m_style.bodySelected.greenF()), float(m_style.bodySelected.blueF()), 1.f};
@@ -2312,27 +2314,34 @@ void ViewWindow::recordFrame(QRhiCommandBuffer* cb, QRhiRenderTarget* rt, QRhiRe
     for (const Item& it : onTop) {
         const SceneObject& o = objects[it.index];
         GpuMesh* g = gpuMesh(o.mesh, rub);
+        const bool cut = o.overlay == SceneOverlay::Cut;
+        const QColor& fill = cut ? m_style.previewCut : o.color;
+        const QColor& edge = cut ? m_style.previewCutEdge : o.color;
         float c[4];
-        mix(c, o.color, kSelectFace, 0.f);
-        c[3] = std::clamp(o.opacity, 0.f, 1.f);
+        mix(c, fill, kSelectFace, 0.f);
+        c[3] = cut ? float(fill.alphaF()) : std::clamp(o.opacity, 0.f, 1.f);
         onTopDraws.push_back({g, uint32_t(instances.size()), 1, 0, g->indexCount});
         instances.push_back(makeInstance(o.transform, c, 0.f));
+        if (cut)
+            instances.back().params[1] = -2.f;   // translucent tool lighting
         triangles += g->indexCount / 3;
         if (g->edgeIndexCount) {
-            float e[4] = {c[0], c[1], c[2], std::min(1.f, c[3] + 0.45f)};
+            float e[4];
+            mix(e, edge, kSelectFace, 0.f);
+            e[3] = cut ? float(edge.alphaF()) : std::min(1.f, c[3] + 0.45f);
             onTopEdgeDraws.push_back({g, uint32_t(instances.size()), 1, 0, g->edgeIndexCount});
-            instances.push_back(makeInstance(o.transform, e, kEdgeWidth * dpr));
+            instances.push_back(makeInstance(o.transform, e, (cut ? 1.6f : kEdgeWidth) * dpr));
             instances.back().params[1] = 4e-4f;   // over its own faces (pulled to the eye too)
         }
-        if (o.hiddenOpacity > 0.f) {
-            c[3] = std::clamp(o.hiddenOpacity, 0.f, 1.f);
+        if (cut) {
+            c[3] = 0.22f;
             previewHiddenDraws.push_back({g, uint32_t(instances.size()), 1, 0, g->indexCount});
             instances.push_back(makeInstance(o.transform, c, 0.f));
             instances.back().params[1] = -1.f;   // flat colour in the shared mesh shader
             if (g->edgeIndexCount) {
-                c[3] = std::min(0.4f, c[3] * 2.8f);
+                c[3] = 0.64f;
                 previewHiddenEdgeDraws.push_back({g, uint32_t(instances.size()), 1, 0, g->edgeIndexCount});
-                instances.push_back(makeInstance(o.transform, c, 1.f * dpr));
+                instances.push_back(makeInstance(o.transform, c, kEdgeWidth * dpr));
                 instances.back().params[1] = 4e-4f;
             }
         }
@@ -3017,6 +3026,12 @@ void ViewWindow::recordFrame(QRhiCommandBuffer* cb, QRhiRenderTarget* rt, QRhiRe
             const double ca = std::cos(t.angle), sa = std::sin(t.angle);
             auto turn = [&](QPointF q) {
                 const QPointF d = q - c;
+                if (!t.planeRight.isNull()) {
+                    QPointF p;
+                    const auto world = t.at + t.planeRight * float(d.x() / dpr) + t.planeDown * float(d.y() / dpr);
+                    if (project(world, p))
+                        return p;
+                }
                 return c + QPointF(ca * d.x() - sa * d.y(), sa * d.x() + ca * d.y());
             };
             {
@@ -3105,7 +3120,7 @@ void ViewWindow::recordFrame(QRhiCommandBuffer* cb, QRhiRenderTarget* rt, QRhiRe
         for (int i = 1; i < m_lasso.size(); ++i)
             segment(m_lasso[i - 1], m_lasso[i], 1.f);
         segment(m_lasso.back(), m_lasso.front(), 0.45f);
-    } else if (m_boxing && m_selectMode == SelectMode::Window) {
+    } else if (m_toolBox || (m_boxing && m_selectMode == SelectMode::Window)) {
         const bool crossing = m_leftNow.x() < m_leftStart.x();
         const float* col = crossing ? kCrossingBox : kWindowBox;
         const QRectF r = QRectF(m_leftStart * dpr, m_leftNow * dpr).normalized();
@@ -3125,6 +3140,28 @@ void ViewWindow::recordFrame(QRhiCommandBuffer* cb, QRhiRenderTarget* rt, QRhiRe
         quad(l, bb - w, rr, bb, 1.f);
         quad(l, t, l + w, bb, 1.f);
         quad(rr - w, t, rr, bb, 1.f);
+    }
+    if (m_userOverlay.editingSketch) {
+        // Keep this inside the viewport so split views indicate precisely which pane is editing.
+        const double w = px.width(), h = px.height(), edge = std::round(2.5 * dpr);
+        const QColor green(26, 168, 108, 226);
+        const QSize dock = property("sketchLeftDock").toSize();
+        const double left = std::max(0, dock.width()) * dpr;
+        const double right = w - property("sketchRightDock").toInt() * dpr;
+        const double bottom = dock.height() < 0 ? h : std::min(h, double(dock.height() * dpr));
+        auto strip = [&](double x0, double y0, double x1, double y1) {
+            if (x1 > x0 && y1 > y0)
+                pushQuad({x0,y0}, {x1,y0}, {x1,y1}, {x0,y1}, green);
+        };
+        strip(left, 0, right, edge);
+        strip(right - edge, edge, right, h - edge);
+        strip(left, edge, left + edge, std::min(bottom, h - edge));
+        if (bottom < h - edge) {
+            // Follow the folded header back to the exposed left edge.
+            strip(0, bottom, left + edge, bottom + edge);
+            strip(0, bottom + edge, edge, h - edge);
+        }
+        strip(bottom < h - edge ? 0 : left, h - edge, right, h);
     }
     if (!overlay.empty()) {
         const quint32 bytes = quint32(overlay.size() * sizeof(OverlayVertex));
@@ -3949,8 +3986,14 @@ const std::vector<PickHit>& ViewWindow::pickList(QPointF logical) const
         h.point = l.a + (l.b - l.a) * float(t);
         h.depth = QVector3D::dotProduct(h.point - origin, dir);
         h.pixels = float(d);
-        // Lines on top of each other (an origin axis and the outlines of the two planes through it): the wider one, drawn
-        // over them, is what's clicked; a construction line under a curve gives way to it (SolidCraft's +0.5 px).
+        // A plane seen edge-on has no interior hit. Its boundary still
+        // belongs to the plane, including in plane-only selection fields.
+        if (l.id == "origin:XY" || l.id == "origin:XZ" || l.id == "origin:YZ" || startsWith(l.id, "plane:")) {
+            h.kind = HitKind::Plane;
+            offer(planes, {h, h.depth + slack});
+            continue;
+        }
+        // Prefer a solid line over a construction line at the same pixel.
         offer(sketch ? curves : axes, {h, d - 0.75 * double(l.width) + (l.dashed ? 0.5 : 0.0)});
     }
     for (const ReferenceQuad& q : m_reference.quads) {
@@ -3982,7 +4025,8 @@ const std::vector<PickHit>& ViewWindow::pickList(QPointF logical) const
         h.point = hit;
         h.depth = t;
         // A profile is pulled towards the eye (it beats the face it lies on), a plane pushed back (a face on it beats it).
-        offer(profile ? profiles : planes, {h, profile ? t - slack : t + slack});
+        const float depth = profile && q.through ? std::min(t, front) : t;
+        offer(profile ? profiles : planes, {h, profile ? depth - slack : depth + slack});
     }
     for (Scored& s : profiles)
         s.area = profileArea[s.hit.ref];
@@ -3992,7 +4036,7 @@ const std::vector<PickHit>& ViewWindow::pickList(QPointF logical) const
         for (Scored& s : *group)
             s.hit.hidden = !through(s.hit.ref) && !m_scene.seen(m_camera, s.hit.point, slack);
     for (Scored& s : profiles)
-        s.hit.hidden = s.hit.depth > front + slack;
+        s.hit.hidden = !through(s.hit.ref) && s.hit.depth > front + slack;
     for (Scored& s : planes)
         s.hit.hidden = !m_referencePlanesFirst && s.hit.depth > front + slack;
     for (auto* group : {&handles, &sketchPoints, &points, &originPoint, &curves, &axes})
@@ -4643,6 +4687,8 @@ void ViewWindow::mousePressEvent(QMouseEvent* e)
             m_holdTimer->start();
     }
     if (m_input && m_input->mousePress(e)) {
+        if (e->button() == Qt::LeftButton)
+            m_leftStart = m_leftNow = e->position();
         e->accept();
         return;
     }
@@ -4684,6 +4730,79 @@ void ViewWindow::mousePressEvent(QMouseEvent* e)
         return;
     }
     QWindow::mousePressEvent(e);
+}
+
+std::vector<SelectionItem> ViewWindow::boxItems(const SelectionBox& box, const SelectionFilter& filter) const
+{
+    const auto dpr = devicePixelRatio();
+    const QRectF pixels(box.rect.topLeft() * dpr, box.rect.bottomRight() * dpr);
+    // Prefer whole bodies, then faces, edges and vertices. A window that
+    // encloses only an edge still works with the default mixed filter.
+    SelectionFilter remaining = filter;
+    while (remaining.bodies || remaining.faces || remaining.edges || remaining.vertices) {
+        auto items = m_scene.boxSelect(m_camera, pixels, box.crossing, remaining);
+        if (!items.empty())
+            return items;
+        if (remaining.bodies)
+            remaining.bodies = false;
+        else if (remaining.faces)
+            remaining.faces = false;
+        else if (remaining.edges)
+            remaining.edges = false;
+        else
+            break;
+    }
+    return {};
+}
+
+template <typename Item>
+static void mergeBox(std::vector<Item>& selection, std::vector<Item> hits, bool toggle)
+{
+    if (selection.empty()) {
+        selection = std::move(hits);
+        return;
+    }
+    for (auto& item : hits) {
+        auto it = std::find(selection.begin(), selection.end(), item);
+        if (it == selection.end())
+            selection.push_back(std::move(item));
+        else if (toggle)
+            selection.erase(it);
+    }
+}
+
+void ViewWindow::addBoxItems(const SelectionBox& box, std::vector<SelectionItem>& selection) const
+{
+    mergeBox(selection, boxItems(box, m_filter), box.modifiers.testFlag(Qt::ControlModifier));
+}
+
+std::vector<std::string> ViewWindow::boxReferences(const SelectionBox& box) const
+{
+    // A curve or filled sketch region can span many draw primitives. A window
+    // has to contain every one of them, a crossing needs only one intersection.
+    std::vector<std::string> order;
+    std::unordered_map<std::string, bool> matches;
+    auto record = [&](const std::string& id, bool hit) {
+        if (id.empty())
+            return;
+        auto [it, inserted] = matches.emplace(id, hit);
+        if (inserted)
+            order.push_back(id);
+        else if (hit == box.crossing)
+            it->second = hit;
+    };
+    QPointF a, b, c, d;
+    for (const auto& p : m_reference.points)
+        record(p.id, toPixels(p.p, a) && box.rect.contains(a));
+    for (const auto& l : m_reference.lines)
+        record(l.id, toPixels(l.a, a) && toPixels(l.b, b) && box.segment(a, b));
+    for (const auto& q : m_reference.quads) {
+        const bool projected = toPixels(q.p[0], a) && toPixels(q.p[1], b) && toPixels(q.p[2], c) && toPixels(q.p[3], d);
+        record(q.id, projected && box.triangle(a, b, c));
+        record(q.id, projected && box.triangle(a, c, d));
+    }
+    std::erase_if(order, [&](const auto& id) { return !matches.at(id); });
+    return order;
 }
 
 void ViewWindow::paintAt(QPointF logical)
@@ -4749,6 +4868,18 @@ void ViewWindow::mouseMoveEvent(QMouseEvent* e)
             m_refInput->referenceDrag(e);
         }
         return;   // else a click, until its release
+    }
+    if (m_drag == Drag::None && m_input && (m_toolBox ||
+        ((e->buttons() & Qt::LeftButton) && (pos - m_leftStart).manhattanLength() > 4 && m_input->canBoxSelect()))) {
+        if (!m_toolBox) {
+            m_holdTimer->stop();
+            m_input->cancelPress();
+            clearHover();
+        }
+        m_toolBox = e->buttons().testFlag(Qt::LeftButton);
+        m_leftNow = pos;
+        requestFrame();
+        return;
     }
     if (m_drag == Drag::None && !m_leftDown) {
         HudInput* h = hudAt(pos);
@@ -4875,6 +5006,13 @@ void ViewWindow::mouseReleaseEvent(QMouseEvent* e)
         clickSelect(e->position(), e->modifiers());
         return;
     }
+    if (m_toolBox && e->button() == Qt::LeftButton) {
+        m_toolBox = false;
+        requestFrame();
+        if (m_input && (e->position() - m_leftStart).manhattanLength() > 4)
+            m_input->selectBox({m_leftStart, e->position(), e->modifiers()});
+        return;
+    }
     if (m_input && m_input->mouseRelease(e))
         return;
     if (e->button() == Qt::LeftButton && m_leftDown) {
@@ -4904,14 +5042,28 @@ void ViewWindow::mouseReleaseEvent(QMouseEvent* e)
                 return;
             }
             // Left to right: entirely inside (window). Right to left: touching (crossing).
-            const bool crossing = e->position().x() < m_leftStart.x();
-            const QRectF rect(m_leftStart * dpr, e->position() * dpr);
-            auto items = m_scene.boxSelect(m_camera, rect, crossing, m_filter);
-            if (!add)
+            const SelectionBox box(m_leftStart, e->position(), e->modifiers());
+            auto items = boxItems(box, m_filter);
+            std::vector<std::string> refs;
+            if (items.empty()) {
+                refs = boxReferences(box);
+                std::erase_if(refs, [&](const std::string& id) {
+                    return m_referenceFilter ? !m_referenceFilter(id)
+                        : id.rfind("sketch:", 0) != 0 && id.rfind("profile:", 0) != 0;
+                });
+            }
+            const bool refsChanged = !refs.empty() || (!add && !m_refSelection.empty());
+            m_pendingPartPick.reset();
+            if (!add) {
+                m_selectedParts.clear();
                 m_scene.selection.clear();
-            for (auto& it : items)
-                if (std::find(m_scene.selection.begin(), m_scene.selection.end(), it) == m_scene.selection.end())
-                    m_scene.selection.push_back(std::move(it));
+                m_refSelection.clear();
+            }
+            const bool toggle = e->modifiers().testFlag(Qt::ControlModifier);
+            mergeBox(m_scene.selection, std::move(items), toggle);
+            mergeBox(m_refSelection, std::move(refs), toggle);
+            if (refsChanged && m_refInput)
+                m_refInput->referenceSelectionChanged();
         } else {
             // A click: what's under it as the context takes it (the hover shows it); again on the spot, the next.
             clickSelect(e->position(), e->modifiers());
@@ -5024,7 +5176,10 @@ void ViewWindow::keyPressEvent(QKeyEvent* e)
     }
     if (m_hudCapture && m_hudCapture->hudKey(e))
         return;
-    if (e->key() == Qt::Key_Escape && (m_boxing || m_leftDown || m_holdTimer->isActive())) {
+    if (e->key() == Qt::Key_Escape && (m_toolBox || m_boxing || m_leftDown || m_holdTimer->isActive())) {
+        m_toolBox = false;
+        if (m_input)
+            m_input->cancelPress();
         m_holdTimer->stop();
         m_boxing = m_leftDown = false;
         m_lasso.clear();
@@ -5064,7 +5219,7 @@ void ViewWindow::setNavigationTool(NavigationTool tool)
     m_navLeft = false;
     m_drag = Drag::None;
     m_holdTimer->stop();
-    m_leftDown = m_boxing = false;
+    m_toolBox = m_leftDown = m_boxing = false;
     endOrbit();
     clearHover();
     setCursor(tool == NavigationTool::Select ? Qt::ArrowCursor : tool == NavigationTool::Zoom ? Qt::SizeVerCursor : Qt::OpenHandCursor);
@@ -5130,6 +5285,7 @@ void ViewWindow::setInputHandler(ViewInputHandler* handler)
 {
     if (handler != m_input)
         setNavigationTool(NavigationTool::Select);
+    m_toolBox = false;
     m_input = handler;
     if (handler)
         clearHover();

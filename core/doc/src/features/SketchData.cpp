@@ -1,4 +1,5 @@
 #include "SketchData.h"
+#include "cc/doc/SketchFragment.h"
 
 #include "Common.h"
 
@@ -178,6 +179,20 @@ sk::Sketch parseSketch(const Json& data, const FieldEval& eval, bool structureOn
             }
             cv.a = cv.poles.front();
             cv.b = cv.poles.back();
+            // A copied projected B-spline keeps its exact parameterization
+            // while its poles become ordinary editable sketch points.
+            if (cv.type == sk::CurveType::Spline && c.contains("knots")) {
+                cv.degree = c.at("degree").get<int>();
+                cv.knots = c.at("knots").get<std::vector<double>>();
+                cv.weights = c.value("weights", std::vector<double>{});
+                if (cv.degree < 1 || cv.degree > 25 || size_t(cv.degree) >= cv.poles.size() ||
+                    cv.knots.size() != cv.poles.size() + size_t(cv.degree) + 1 ||
+                    !std::is_sorted(cv.knots.begin(), cv.knots.end()) ||
+                    cv.knots[size_t(cv.degree)] >= cv.knots[cv.poles.size()] ||
+                    (!cv.weights.empty() && cv.weights.size() != cv.poles.size()) ||
+                    std::any_of(cv.weights.begin(), cv.weights.end(), [](double w) { return !(w > 0); }))
+                    throw FeatureError(id + ": invalid spline degree, knots or weights");
+            }
             if (cv.type == sk::CurveType::FitSpline) {
                 cv.handle0 = c.value("handle0", std::string());
                 cv.handle1 = c.value("handle1", std::string());
@@ -582,6 +597,69 @@ std::vector<std::string> curvePoints(const Json& c)
 
 } // namespace
 
+sk::Sketch parseSketchFragment(const Json& add)
+{
+    auto require = [](bool ok) {
+        if (!ok)
+            throw FeatureError("Invalid sketch clipboard data");
+    };
+    require(add.is_object() && add.contains("points") && add["points"].is_object() && !add["points"].empty());
+    std::set<std::string> ids, points, curves;
+    auto unique = [&](const std::string& id) {
+        require(id.size() > 1 && id.front() == '$' && ids.insert(id).second);
+    };
+    for (const auto& [id, xy] : add["points"].items()) {
+        unique(id);
+        points.insert(id);
+    }
+    for (const auto& [key, items] : add.items()) {
+        if (key == "points")
+            continue;
+        require(items.is_array() && (key == "curves" || key == "dimensions" || key == "constraints" || key == "texts"));
+        for (const auto& item : items) {
+            const std::string id = item.at("id").get<std::string>();
+            unique(id);
+            if (key == "curves") {
+                curves.insert(id);
+                for (const auto* field : kPointKeys)
+                    if (item.contains(field))
+                        require(item[field].is_string());
+                for (const auto& point : curvePoints(item))
+                    require(points.count(point));
+            }
+            for (const auto* field : {"value", "value2", "radius", "minor", "rho", "height", "angle"})
+                if (item.contains(field))
+                    require(item[field].is_number());
+        }
+    }
+    for (const char* key : {"constraints", "dimensions"})
+        for (const auto& item : add.value(key, Json::array())) {
+            require(!item.contains("source") && !item.contains("infer") && item.at("refs").is_array());
+            const bool angle = item.value("type", "") == "angle";
+            for (const auto& r : item["refs"])
+                require(points.count(r.get<std::string>()) || curves.count(r.get<std::string>()) ||
+                        (angle && (r == sk::kAxisX || r == sk::kAxisY)));
+            if (item.contains("vertex"))
+                require(points.count(item["vertex"].get<std::string>()));
+            for (const auto* field : {"at", "off"})
+                if (item.contains(field)) {
+                    const auto& a = item[field];
+                    require(a.is_array() && a.size() == 2 && a[0].is_number() && a[1].is_number());
+                }
+        }
+    for (const auto& tx : add.value("texts", Json::array())) {
+        require(points.count(tx.at("at").get<std::string>()) && tx.at("height").get<double>() > 0 &&
+                tx.at("text").is_string());
+        if (tx.contains("path"))
+            require(curves.count(tx["path"].get<std::string>()));
+        for (const auto& r : tx.value("box_points", Json::array()))
+            require(points.count(r.get<std::string>()));
+    }
+    return parseSketch(add, [](const Json& field, UnitKind unit) {
+        return field.get<double>() * (unit == UnitKind::Angle ? 3.14159265358979323846 / 180 : 1.);
+    });
+}
+
 SketchEdit applySketchEdit(const Json& data, const Json& args)
 {
     SketchEdit out;
@@ -753,6 +831,17 @@ SketchEdit applySketchEdit(const Json& data, const Json& args)
                 d["points"][idFor(item, "p")] = it.value();
             }
         }
+        std::map<std::vector<std::string>, std::string> relations;
+        auto keyOf = [&](const Json& k) {
+            const auto type = sk::constraintTypeFromName(k.value("type", ""));
+            if (!type)
+                return std::vector<std::string>{};
+            const int half = !k.contains("half") ? 0 : k["half"] == "middle" ? 2 : 1;
+            return sk::relationKey(*type, refsOf(k, k.value("id", "")), half);
+        };
+        if (add.contains("constraints"))
+            for (const auto& k : d["constraints"])
+                relations.emplace(keyOf(k), k.value("id", ""));
         for (const char* key : {"curves", "constraints", "dimensions", "projections", "texts"}) {
             if (!add.contains(key))
                 continue;
@@ -765,6 +854,22 @@ SketchEdit applySketchEdit(const Json& data, const Json& args)
                 if (!item.is_object())
                     throw FeatureError(std::string("add.") + key + " takes objects");
                 Json it = item;
+                if (std::strcmp(key, "constraints") == 0) {
+                    // Points and curves already have their real ids. Match
+                    // both existing relations and earlier ones in this batch.
+                    for (auto& ref : it.at("refs"))
+                        ref = mapRef(ref);
+                    const auto identity = keyOf(it);
+                    if (!identity.empty()) {
+                        auto found = relations.find(identity);
+                        if (found != relations.end()) {
+                            const auto want = item.value("id", "");
+                            if (!want.empty() && want.front() == '$')
+                                out.ids[want] = found->second;
+                            continue;
+                        }
+                    }
+                }
                 it["id"] = idFor(item, isCurve ? "c" : isText ? "t" : isProjection ? "j" : "k");
                 if (!isCurve && !isProjection)
                     out.added.push_back(it["id"].get<std::string>());
@@ -784,6 +889,7 @@ SketchEdit applySketchEdit(const Json& data, const Json& args)
                         out.added.pop_back();
                         continue;
                     }
+                    relations.emplace(keyOf(it), it["id"].get<std::string>());
                     if (infer)
                         out.inferred.push_back(it["id"].get<std::string>());
                 }
@@ -804,10 +910,15 @@ SketchEdit applySketchEdit(const Json& data, const Json& args)
                 if (k.contains("refs") && k["refs"].is_array())
                     for (Json& r : k["refs"])
                         r = mapRef(r);
+        for (Json& dim : d["dimensions"])
+            if (dim.contains("vertex"))
+                dim["vertex"] = mapRef(dim["vertex"]);
         if (d.contains("texts"))
             for (Json& tx : d["texts"]) {
                 if (tx.contains("at"))
                     tx["at"] = mapRef(tx["at"]);
+                if (tx.contains("path"))
+                    tx["path"] = mapRef(tx["path"]);
                 if (tx.contains("box_points") && tx["box_points"].is_array())
                     for (Json& c : tx["box_points"])
                         c = mapRef(c);
@@ -955,6 +1066,116 @@ Json without(const Json& data, const std::string& id)
     return d;
 }
 
+// Seed a new size from the free section containing the measurement. Previously
+// sized geometry, the origin and fixed geometry act as boundaries. This changes
+// only the candidate supplied to the solver, never the stored parameter values.
+bool seedSection(sk::Sketch& s, const std::vector<std::string>& added)
+{
+    using DT = sk::DimensionType;
+    const sk::Dimension* target = nullptr;
+    std::set<std::string> held;
+    std::map<std::string, std::vector<std::string>> graph;
+    auto connect = [&](const std::string& a, const std::string& b) {
+        if (a.empty() || b.empty())
+            return;
+        graph[a].push_back(b);
+        graph[b].push_back(a);
+    };
+    for (const auto& p : s.points)
+        if (p.fixed)
+            held.insert(p.id);
+    for (const auto& c : s.curves) {
+        if (s.isBuiltin(c.id) || c.projected)
+            held.insert(c.id);
+        for (auto id : {&c.a, &c.b, &c.center, &c.apex, &c.handle0, &c.handle1})
+            connect(c.id, *id);
+        for (const auto& p : c.poles)
+            connect(c.id, p);
+    }
+    bool sized = false;
+    for (const auto& d : s.dimensions) {
+        if (d.driven)
+            continue;
+        if (std::find(added.begin(), added.end(), d.id) != added.end()) {
+            if (target || (d.type != DT::Distance && d.type != DT::Diameter && d.type != DT::Radius))
+                return false;
+            target = &d;
+        } else if (d.type != DT::Angle) {
+            sized = true;
+            held.insert(d.refs.begin(), d.refs.end());
+        }
+    }
+    if (!target || !sized || target->refs.empty() || target->edge || target->midpoint)
+        return false;
+    for (const auto& k : s.constraints) {
+        if (k.type == sk::ConstraintType::Fix)
+            held.insert(k.refs.begin(), k.refs.end());
+        else
+            for (size_t i = 1; i < k.refs.size(); ++i)
+                connect(k.refs.front(), k.refs[i]);
+    }
+    // Do not walk across a dimensioned line through its shared endpoints.
+    for (const auto& c : s.curves)
+        if (held.count(c.id))
+            for (const auto& p : graph[c.id])
+                if (s.point(p))
+                    held.insert(p);
+    std::vector<std::string> queue(target->refs);
+    std::set<std::string> visited;
+    std::vector<const sk::Point*> anchors;
+    const sk::Point* first = nullptr;
+    bool axial = true;
+    for (size_t i = 0; i < queue.size(); ++i) {
+        const auto id = queue[i];
+        if (!visited.insert(id).second)
+            continue;
+        const auto* p = s.point(id);
+        if (held.count(id)) {
+            if (!p)
+                return false;
+            anchors.push_back(p);
+            continue;
+        }
+        if (p && !first)
+            first = p;
+        if (const auto* c = s.curve(id)) {
+            const auto *a = s.point(c->a), *b = s.point(c->b);
+            if (c->type != sk::CurveType::Line || !a || !b ||
+                (std::abs(a->x-b->x) > 1e-7 && std::abs(a->y-b->y) > 1e-7))
+                axial = false;
+        }
+        for (const auto& next : graph[id])
+            queue.push_back(next);
+    }
+    if (!first)
+        return false;
+    const auto& pivot = anchors.empty() ? *first : *anchors.front();
+    bool scaleX = true, scaleY = true;
+    for (const auto* anchor : anchors) {
+        scaleX &= std::abs(anchor->x - pivot.x) < 1e-8;
+        scaleY &= std::abs(anchor->y - pivot.y) < 1e-8;
+    }
+    if ((!scaleX && !scaleY) || ((!scaleX || !scaleY) && !axial))
+        return false;
+    const double current = sk::measure(s, *target);
+    if (current <= 1e-8 || target->value <= 1e-8)
+        return false;
+    const double factor = target->value / current, x = pivot.x, y = pivot.y;
+    if (!std::isfinite(factor) || std::abs(factor-1) < 1e-8)
+        return false;
+    for (auto& p : s.points)
+        if (visited.count(p.id) && !held.count(p.id)) {
+            if (scaleX)
+                p.x = x + (p.x-x) * factor;
+            if (scaleY)
+                p.y = y + (p.y-y) * factor;
+        }
+    for (auto& c : s.curves)
+        if (visited.count(c.id) && !held.count(c.id) && !c.fixedRadius)
+            c.radius *= factor;
+    return std::abs(sk::measure(s, *target) - target->value) < 1e-7 * (1 + target->value);
+}
+
 } // namespace
 
 SketchSolveReport solveSketchEdit(Json& data, const FieldEval& eval, const std::vector<std::string>& added,
@@ -989,7 +1210,24 @@ SketchSolveReport solveSketchEdit(Json& data, const FieldEval& eval, const std::
             if (!inferredSet.count(id))
                 opt.checkLast.push_back(id);
         opt.checkLast.insert(opt.checkLast.end(), live.begin(), live.end());
-        rep.result = s::solve(sk, opt);
+        bool seeded = false;
+        if (drag.empty() && !added.empty() && sk.dimensions.size() > 1) {
+            s::Sketch candidate = sk;
+            try {
+                if (seedSection(candidate, added)) {
+                    auto result = s::solve(candidate, opt);
+                    if (result.ok && !result.flipped && result.collapsed.empty() && !s::changesTangent(sk, candidate)) {
+                        sk = std::move(candidate);
+                        rep.result = std::move(result);
+                        seeded = true;
+                    }
+                }
+            } catch (const std::exception&) {
+                // Unsupported measurements take the ordinary continuation path.
+            }
+        }
+        if (!seeded)
+            rep.result = s::solve(sk, opt);
         if (!rep.result.error.empty())
             throw FeatureError(rep.result.error);
         const std::set<std::string> red(rep.result.redundant.begin(), rep.result.redundant.end());
@@ -1004,7 +1242,9 @@ SketchSolveReport solveSketchEdit(Json& data, const FieldEval& eval, const std::
                 drop = *it;
         // An added dimension the sketch already determines (and holds to): a reference dimension.
         std::vector<std::string> dims;
-        if (drop.empty() && !drivenDone && redundantToDriven)
+        // A collapsed trial can lose rank. Never turn the user's input into a
+        // reference dimension on the strength of that degenerate solution.
+        if (drop.empty() && !drivenDone && redundantToDriven && rep.result.collapsed.empty())
             for (const auto& id : added)
                 if (red.count(id) && !fail.count(id) && isDimensionOf(data, id))
                     dims.push_back(id);

@@ -3,13 +3,11 @@
 #include "cc/ui/Canvas.h"
 #include "cc/render/Viewport.h"
 #include "cc/sketch/Solver.h"
-#include <QActionGroup>
 #include <QComboBox>
 #include <QApplication>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
-#include <QMenu>
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QTimer>
@@ -25,81 +23,27 @@ using namespace sketchdetail;
 
 bool SketchEditor::mousePress(QMouseEvent* e)
 {
+    if (m_paste) {
+        if (e->button() == Qt::RightButton)
+            cancelPaste();
+        else if (e->button() == Qt::LeftButton) {
+            m_pressed = true;
+            mouseMove(e);
+        }
+        return e->button() == Qt::RightButton || e->button() == Qt::LeftButton;
+    }
     if (e->button() == Qt::RightButton) {
-        // Placing a distance from a circle / arc: from its centre or its edge.
-        if (m_tool == Tool::Dimension && m_picks.size() == 2)
-            if (const sk::Sketch* s = shown()) {
-                Json dim;
-                sk::Dimension probe;
-                double u = 0, v = 0;
-                toSketch(e->position(), u, v);
-                if (buildDimension(u, v, dim, probe) && probe.edge != 0) {
-                    if (m_dimMenu)
-                        m_dimMenu->deleteLater();
-                    auto* menu = new QMenu(m_viewport);
-                    m_dimMenu = menu;
-                    connect(menu, &QObject::destroyed, this, [this, menu] {
-                        if (m_dimMenu == menu)
-                            m_dimMenu = nullptr;
-                    });
-                    connect(this, &QObject::destroyed, menu, &QObject::deleteLater);
-                    menu->setObjectName("sketch:dimension_menu");
-                    auto* g = new QActionGroup(menu);
-                    for (const bool t : {false, true}) {
-                        QAction* act = menu->addAction(t ? tr("&Tangent") : tr("&Center"));
-                        act->setCheckable(true);
-                        act->setChecked(t == m_edgeTangent);
-                        g->addAction(act);
-                        connect(act, &QAction::triggered, this, [this, t] {
-                            m_edgeTangent = t;
-                            rebuildOverlay();
-                        });
-                    }
-                    const QPoint global = e->globalPosition().toPoint();
-                    QTimer::singleShot(0, menu, [menu, global] { menu->popup(global); });
-                    return true;
-                }
-                (void)s;
-            }
-        // Placing a dimension on a circle / arc: radius or diameter (Fusion's right-click).
-        if (m_tool == Tool::Dimension && m_picks.size() == 1 && m_picks[0].kind == Kind::Curve)
-            if (const sk::Sketch* s = shown())
-                if (const sk::Curve* c = s->curve(m_picks[0].id);
-                    c && (c->type == sk::CurveType::Circle || c->type == sk::CurveType::Arc)) {
-                    const bool circle = c->type == sk::CurveType::Circle;
-                    const bool diameter = circle != m_radialSwap;
-                    if (m_dimMenu)
-                        m_dimMenu->deleteLater();
-                    auto* menu = new QMenu(m_viewport);
-                    m_dimMenu = menu;
-                    connect(menu, &QObject::destroyed, this, [this, menu] {
-                        if (m_dimMenu == menu)
-                            m_dimMenu = nullptr;
-                    });
-                    connect(this, &QObject::destroyed, menu, &QObject::deleteLater);
-                    menu->setObjectName("sketch:dimension_menu");
-                    auto* g = new QActionGroup(menu);
-                    for (const bool d : {false, true}) {
-                        QAction* a = menu->addAction(d ? tr("&Diameter") : tr("&Radius"));
-                        a->setCheckable(true);
-                        a->setChecked(d == diameter);
-                        g->addAction(a);
-                        connect(a, &QAction::triggered, this, [this, d, circle] {
-                            m_radialSwap = d != circle;
-                            rebuildOverlay();
-                        });
-                    }
-                    const QPoint global = e->globalPosition().toPoint();
-                    QTimer::singleShot(0, menu, [menu, global] { menu->popup(global); });
-                    return true;
-                }
         // On a dimension (nothing being drawn): its options (Fusion's right-click menu).
         if (m_clicks.empty() && m_picks.empty()) {
             const Hit h = hitTest(e->position());
             if (h.kind == Kind::Dimension) {
-                dimensionMenu(h.id, e->globalPosition().toPoint());
+                dimensionMenu(*e, h.id);
                 return true;
             }
+        }
+        if (m_tool == Tool::Dimension) {
+            dimensionMenu(*e);
+            return true;
         }
         // Backs out a level, like Esc: a spline made, a line chain ended, the tool ended. (Nothing
         // to back out of: the marking menu's.)
@@ -302,6 +246,15 @@ bool SketchEditor::mouseMove(QMouseEvent* e)
     m_cursor = e->position();
     m_haveCursor = true;
     m_mods = e->modifiers();
+    if (m_paste) {
+        double u, v;
+        if (toSketch(m_cursor, u, v))
+            m_hoverSnap = snapAt(m_cursor);
+        else
+            m_hoverSnap.reset();
+        rebuildOverlay();
+        return true;
+    }
     if (m_drawDragArmed && !m_drawDragging && m_pressed && (e->buttons() & Qt::LeftButton) && m_clicks.empty() &&
         m_pressSnap && QLineF(e->position(), m_pressAt).length() >= kDrawDragPx) {
         // Dragged out from the press: its first point is where it was pressed; the release is the next.
@@ -353,15 +306,6 @@ bool SketchEditor::mouseMove(QMouseEvent* e)
             updateDrag(u, v);
             return true;
         }
-        if (m_pressHit.kind == Kind::None) {
-            m_boxing = true;
-            rebuildOverlay();
-            return true;
-        }
-    }
-    if (m_boxing) {
-        rebuildOverlay();
-        return true;
     }
     if (!drawing() && !m_arcFromChain) {
         const Hit h = hitTest(e->position());
@@ -405,6 +349,14 @@ bool SketchEditor::mouseRelease(QMouseEvent* e)
 {
     if (e->button() != Qt::LeftButton)
         return e->button() == Qt::RightButton;
+    if (m_paste) {
+        if (m_pressed) {
+            m_pressed = false;
+            mouseMove(e);
+            placePaste();
+        }
+        return true;
+    }
     if (m_cmdDragging) {   // Free Move: the drag set the values; the dialog's OK makes it
         m_cmdDragging = false;
         m_pressed = false;
@@ -452,55 +404,6 @@ bool SketchEditor::mouseRelease(QMouseEvent* e)
     }
     if (!wasPressed)
         return true;
-    if (m_boxing) {
-        m_boxing = false;
-        // Left to right: entirely inside. Right to left: touching. (Fusion's rule.)
-        const sk::Sketch* s = shown();
-        double u0, v0, u1, v1;
-        if (s && toSketch(m_pressAt, u0, v0) && toSketch(e->position(), u1, v1)) {
-            const bool crossing = e->position().x() < m_pressAt.x();
-            const double lo[2] = {std::min(u0, u1), std::min(v0, v1)}, hi[2] = {std::max(u0, u1), std::max(v0, v1)};
-            auto inside = [&](double x, double y) { return x >= lo[0] && x <= hi[0] && y >= lo[1] && y <= hi[1]; };
-            if (!(e->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier)))
-                m_selection.clear();
-            for (const sk::Point& p : s->points)
-                if (!s->isBuiltin(p.id) && inside(p.x, p.y))
-                    m_selection.insert(p.id);
-            for (const sk::Curve& c : s->curves) {
-                if (s->isBuiltin(c.id))
-                    continue;
-                // Sample it: all samples inside (window) or any (crossing).
-                int in = 0, n = 0;
-                auto sample = [&](double x, double y) {
-                    ++n;
-                    in += inside(x, y);
-                };
-                try {
-                    const auto pts = sk::sampleCurve(*s, c, 48);
-                    if (c.type == sk::CurveType::Line)
-                        for (int k = 0; k <= 16; ++k)
-                            sample(pts[0][0] + (pts[1][0] - pts[0][0]) * k / 16, pts[0][1] + (pts[1][1] - pts[0][1]) * k / 16);
-                    else
-                        for (const auto& p : pts)
-                            sample(p[0], p[1]);
-                } catch (const std::exception&) {
-                }
-                if (crossing ? in > 0 : in == n)
-                    m_selection.insert(c.id);
-            }
-            for (const auto& t : m_texts) {
-                const sk::Point* a = s->point(t.anchor);
-                if (!a)
-                    continue;
-                const double x0 = a->x + t.lo[0], y0 = a->y + t.lo[1], x1 = a->x + t.hi[0], y1 = a->y + t.hi[1];
-                const int in = inside(x0, y0) + inside(x1, y0) + inside(x1, y1) + inside(x0, y1);
-                if (crossing ? in > 0 : in == 4)
-                    m_selection.insert(t.id);
-            }
-        }
-        rebuildOverlay();
-        return true;
-    }
     if (m_arcFromChain) {
         m_arcFromChain = false;
         if ((e->position() - m_pressAt).manhattanLength() > 4) {
@@ -530,7 +433,10 @@ bool SketchEditor::mouseRelease(QMouseEvent* e)
         rebuildOverlay();
         return true;
     }
-    Hit h = hitTest(e->position());
+    // Preserve the target that was highlighted on press, even if the
+    // pointer drifted before release. Box selection starts in empty space.
+    const bool pick = m_tool == Tool::Dimension || (m_tool >= Tool::Coincident && m_tool != Tool::Pierce);
+    Hit h = pick && m_pressHit.kind != Kind::None ? m_pressHit : hitTest(e->position());
     if (typing() && h.kind == Kind::Dimension) {
         const QString name = parameterOf(h.id);
         if (!name.isEmpty()) {
@@ -590,6 +496,9 @@ bool SketchEditor::mouseRelease(QMouseEvent* e)
         rebuildOverlay();
         break;
     case Tool::Dimension:
+        m_haveCursor = true;
+        m_cursor = e->position();
+        m_hover = h;
         dimensionPick(h, e->position());
         break;
     case Tool::PathLength:
@@ -627,6 +536,10 @@ bool SketchEditor::mouseDoubleClick(QMouseEvent* e)
         editDimension(h.id, e->position());
         return true;
     }
+    // Qt sends a double-click in place of the second press. Keep its
+    // release paired for closely spaced dimension and constraint picks.
+    if (m_tool == Tool::Dimension || m_tool >= Tool::Coincident)
+        return mousePress(e);
     if (h.kind == Kind::Text && m_tool == Tool::Select) {
         editTextDialog(h.id);
         return true;
@@ -644,6 +557,28 @@ bool SketchEditor::mouseDoubleClick(QMouseEvent* e)
 
 bool SketchEditor::keyPress(QKeyEvent* e)
 {
+    // Only viewport input reaches here. Text fields keep the native clipboard.
+    if (!m_pressed && !m_dragging && m_dimDrag.empty() && (!m_editor || !m_editor->isVisible()) &&
+        (e->matches(QKeySequence::Copy) || e->matches(QKeySequence::Paste))) {
+        if (!e->isAutoRepeat()) {
+            if (e->matches(QKeySequence::Paste))
+                beginPaste();
+            else if (!m_paste)
+                copySelection();
+        }
+        return true;
+    }
+    if (m_paste) {
+        if (e->key() == Qt::Key_Escape)
+            cancelPaste();
+        else if (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter)
+            placePaste();
+        else if (e->key() != Qt::Key_Alt && e->key() != Qt::Key_Shift && e->key() != Qt::Key_Control)
+            return true;
+        else
+            modifiersChanged(e->modifiers());
+        return true;
+    }
     if (m_panel && e->key() == Qt::Key_Escape) {
         setTool(Tool::Select);
         return true;

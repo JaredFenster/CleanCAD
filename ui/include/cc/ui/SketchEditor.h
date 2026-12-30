@@ -46,6 +46,7 @@ class QComboBox;
 class QMenu;
 class QLineEdit;
 class QSpinBox;
+class QTimer;
 
 namespace cc::render {
 class Viewport;
@@ -117,8 +118,11 @@ public:
 
     // ViewInputHandler
     bool mousePress(QMouseEvent* e) override;
+    void cancelPress() override { m_pressed = false; }
+    bool canBoxSelect() override;
+    void selectBox(const cc::render::SelectionBox& box) override;
     bool mouseMove(QMouseEvent* e) override;
-    QString cursorHint() const override { return m_tool == Tool::Select ? QString() : QStringLiteral("sketch"); }
+    QString cursorHint() const override { return m_tool == Tool::Select && !m_paste ? QString() : QStringLiteral("sketch"); }
     bool mouseRelease(QMouseEvent* e) override;
     bool mouseDoubleClick(QMouseEvent* e) override;
     bool keyPress(QKeyEvent* e) override;
@@ -168,6 +172,11 @@ private:
         // A line being drawn: perpendicular / parallel / tangent to inferRef, or through the centre
         // of the circle inferRef ("center"): made on the click.
         std::string infer, inferRef;
+        std::string quadrantCenter;
+        bool quadrantVertical = false;
+        // Implicit references to the sketch support face, only materialised on commit.
+        nlohmann::ordered_json support;
+        std::string supportSuffix;
         QString label;          // what it snapped to, shown at the cursor: "X", "Mid", "On", "T", ...
         bool guide = false;     // the inference's dashed guide, from (g0) to (g1), sketch coordinates
         double g0u = 0, g0v = 0, g1u = 0, g1v = 0;
@@ -209,6 +218,7 @@ private:
     double pixelSize(QPointF logical) const;         // sketch units per logical pixel there
     Hit hitTest(QPointF logical, const std::set<std::string>& ignore = {}) const;
     Hit hitGeometry(QPointF logical, const std::set<std::string>& ignore = {}) const;   // no constraint marks
+    Snap rawSnapAt(QPointF logical, const std::set<std::string>& ignore) const;
     Snap snapAt(QPointF logical, const std::set<std::string>& ignore = {}) const;
 
     // Drawing
@@ -230,6 +240,7 @@ private:
 
     // Edits
     bool apply(const nlohmann::ordered_json& args, const QString& label, nlohmann::ordered_json* result = nullptr);
+    void constrainSnap(const Snap& s, const std::string& id, cc::doc::Json& add, int& tmp, cc::doc::Json& constraints);
     std::string pointRef(const Snap& s, nlohmann::ordered_json& add, int& tmp, nlohmann::ordered_json& constraints);
     // A centre (circle, arc, ellipse, a centred rectangle, a lone point): on an existing point it
     // is a new point held there by a coincident constraint, so it shows and can be deleted.
@@ -253,7 +264,7 @@ private:
     int m_polygonSides = 6;       // the last typed (Fusion keeps it)
     static bool isSlotTool(Tool t)
     {
-        return t == Tool::SlotOverall || t == Tool::SlotCenter || t == Tool::SlotArc3 || t == Tool::SlotArcCenter;
+        return t == Tool::Slot || t == Tool::SlotOverall || t == Tool::SlotCenter || t == Tool::SlotArc3 || t == Tool::SlotArcCenter;
     }
     // A slot variant's middle (a line: centres a, b; an arc: centre, radius, start, sweep) from its
     // clicks so far and the cursor (false: not enough yet); width: from a last click.
@@ -262,7 +273,10 @@ private:
         double ax = 0, ay = 0, bx = 0, by = 0;            // a line's two end centres
         double cx = 0, cy = 0, r = 0, a0 = 0, sweep = 0;  // an arc's
         double width = 0;
+        std::string contact;  // the side or end cap touched by the width pick
+        bool roundCenter(double& x, double& y) const;
     };
+    void commitSlot(const std::vector<Snap>& clicks, const Snap& width, const cc::doc::Json& dims);
     bool slotPath(const std::vector<Snap>& clicks, const Snap& cur, SlotPath& out) const;
     std::string m_chainStart;     // the line chain's first point: closing on it ends the chain
     void finishSpline(bool closed);
@@ -298,9 +312,8 @@ private:
     void dimensionPick(const Hit& h, QPointF logical);
     void placeDimension(QPointF logical);
     void editDimension(const std::string& id, QPointF logical);
-    // Right-click on a dimension: aligned / horizontal / vertical, to a line's midpoint,
-    // radius / diameter, where they apply.
-    void dimensionMenu(const std::string& id, QPoint global);
+    // With no id, change the pending dimension without committing the picks.
+    void dimensionMenu(const QMouseEvent& event, const std::string& id = {});
     // Fusion: the first dimension of a sketch nothing holds the size of yet scales it all.
     bool scalesAll() const;
 
@@ -352,7 +365,8 @@ private:
     std::shared_ptr<const cc::doc::ModelState> stateBeforeSketch() const;
     std::vector<std::vector<std::array<double, 2>>> m_projPreview;
     // Adds a pick (or takes it out again); refused, said on the status line, if all it gives is in the sketch already.
-    void toggleProjectPick(const cc::doc::Json& pj, const cc::render::SelectionItem& item);
+    void toggleProjectPick(const cc::doc::Json& pj, const cc::render::SelectionItem& item, bool defer = false);
+    void projectBox(const cc::render::SelectionBox& box);
     // Points that aren't on their curve (a projected spline's inner poles, a projected conic's apex): not drawn, not
     // snapped to, not picked.
     bool offCurve(const cc::sketch::Sketch& s, const std::string& id) const;
@@ -387,9 +401,10 @@ private:
     cc::doc::Json m_cmdPivot, m_cmdOrigin, m_cmdTarget;   // a point id or [u, v]; null: not set
     bool m_cmdDragging = false;                           // Free Move: dragged in the view
     double m_cmdDragU = 0, m_cmdDragV = 0, m_cmdDragX0 = 0, m_cmdDragY0 = 0;
-    // Offset: chain selection (curves joined end to end, or only tangent ones) and the preview.
+    enum class ChainMode { Connected, Tangent, Profile };
+    std::vector<std::string> chainOf(const std::string& id, ChainMode mode) const;
+    // Offset: chain selection and the preview.
     QCheckBox *m_cmdChain = nullptr, *m_cmdTangent = nullptr;
-    std::vector<std::string> chainOf(const std::string& id, bool tangentOnly) const;
     void updateOffsetPreview();
     std::vector<std::pair<std::vector<std::array<double, 2>>, bool>> m_offsetPreview;   // polylines, construction
     void openCommand(Tool tool);
@@ -461,7 +476,7 @@ private:
     QString typedProblem(int field) const;
     QString m_typedError[2];
     void constraintPick(const Hit& h);
-    bool tryConstraint();                            // applies the tool to the picks if they fit
+    bool tryConstraint(bool fromSelection = false);                            // applies the tool to the picks if they fit
     void resetTool();
 
     // Dragging
@@ -473,6 +488,30 @@ private:
     std::string m_featureId;
     cc::render::Viewport* m_viewport;
     cc::doc::RegenResultPtr m_result;
+    struct SupportEdge {
+        nlohmann::ordered_json ref;
+        std::string id, kind;
+        std::vector<std::array<double, 2>> path;
+        bool circular = false;
+        double cx = 0, cy = 0, radius = 0;
+    };
+    struct SupportVertex {
+        nlohmann::ordered_json ref;
+        Hit hit;
+    };
+    std::vector<SupportEdge> m_supportEdges;
+    std::vector<SupportVertex> m_supportVertices;
+    void refreshSupportGeometry();
+    const SupportVertex* supportVertex(double u, double v, double reach) const;
+    static Snap vertexSnap(const SupportVertex& vertex);
+    Hit hitSupport(QPointF logical, bool verticesOnly) const;
+    void stageSupport(const Hit& hit);
+    void addPickedSupports(cc::doc::Json& add) const;
+    // Fixed geometry for the in-progress dimension or relation only. Its
+    // linked projection is committed together with the referencing edit.
+    std::unique_ptr<cc::sketch::Sketch> m_pickGeometry;
+    const cc::sketch::Sketch* pickGeometry() const { return m_pickGeometry ? m_pickGeometry.get() : shown(); }
+    const cc::sketch::Curve* guideSource(const Snap& start) const;
     gp_Ax3 m_frame;       // displayed world frame (picking, drawing and camera)
     gp_Ax3 m_modelFrame;  // component-local frame (projection/rebuild geometry)
     std::shared_ptr<const cc::sketch::Sketch> m_solved;
@@ -487,6 +526,21 @@ private:
     QPointF m_cursor;
     bool m_haveCursor = false;
     std::set<std::string> m_selection;
+    struct Paste {
+        cc::doc::Json add;
+        struct Stroke {
+            std::vector<std::array<double, 2>> path;
+            bool construction, centerline;
+        };
+        std::vector<Stroke> strokes;
+        std::vector<std::array<double, 2>> points;
+        double u = 0, v = 0;   // insertion point in the source sketch
+    };
+    std::optional<Paste> m_paste;
+    void copySelection();
+    void beginPaste();
+    void placePaste();
+    void cancelPaste();
     QString m_quickMeasure;   // what the readout was last told
     Hit m_hover;
     std::vector<Hit> m_picks;                        // dimension / constraint picks
@@ -502,13 +556,13 @@ private:
     std::string m_chainCurve;                        // the line tool's last curve (tangent arcs)
     bool m_arcFromChain = false;                     // dragging a tangent arc off the chain end
     std::string m_tangentFrom, m_tangentAt;          // the tangent arc tool's curve and end
-    bool m_boxing = false;                           // a selection box in the select tool
+
     void finishSpline();                             // ends a spline being clicked out
 
     // A drag in progress
     bool m_pressed = false;
     bool m_dragging = false;
-    void updateDragProfiles();
+    QTimer* m_dragFillTimer = nullptr;
     // A dimension being dragged (its value and line follow the cursor; committed on release).
     std::string m_dimDrag;
     double m_dimDragU = 0, m_dimDragV = 0;     // where its value is now
@@ -517,18 +571,16 @@ private:
     QPointF m_pressAt;
     Hit m_pressHit;
     double m_dragU0 = 0, m_dragV0 = 0;
-    // Where the last frame of the drag held the dragged points (from their start): the next frame steps
-    // from there (SolidCraft's hold and step), and how many steps the last took (for scripts).
+    // Last pointer displacement from the press, including blocked moves.
     double m_dragLastDu = 0, m_dragLastDv = 0;
     int m_dragSteps = 0;
+    bool m_dragGroup = false;
     std::vector<std::pair<std::string, std::pair<double, double>>> m_dragStart;   // point -> start
     // A circle whose centre can't move, dragged by its rim: its size follows the cursor.
     std::string m_dragRim;
-    double m_dragRimU = 0, m_dragRimV = 0;
     std::pair<std::string, std::pair<double, double>> m_dragRimCentre;   // its centre, where the drag began
-    // The dragged sketch's regions (its fill follows the drag); slow to find: the ones before.
+    // Exact regions for a stationary drag, discarded as soon as the cursor moves.
     std::vector<cc::doc::Profile> m_dragProfiles;
-    bool m_dragProfilesSlow = false;
     // What the drag snapped to (a point, a line's midpoint, a curve, the grid) and which dragged
     // point it holds there: on release it becomes a coincident / midpoint constraint.
     std::optional<Snap> m_dragSnap;
@@ -537,8 +589,13 @@ private:
     uint64_t m_waitGeneration = 0;                   // keep the preview until this result
 
     QMenu* m_dimMenu = nullptr;
-    bool m_radialSwap = false;
-    bool m_edgeTangent = false;   // the distance being placed from a circle / arc: from its edge, not its centre   // the dimension being placed on a circle / arc: the other of radius / diameter   // the last dimension menu (kept till the next: scripts trigger it)
+    struct DimensionOptions {
+        std::optional<cc::sketch::Orientation> orientation;   // unset follows the cursor
+        std::optional<cc::sketch::DimensionType> radial;
+        enum class Edge { Center, Outer, Inner };
+        Edge edge = Edge::Center;
+        bool midpoint = false;
+    } m_dimOptions;   // one placement, cleared on commit or cancel
     std::vector<std::pair<size_t, std::string>> m_labelOf;   // overlay text index -> dimension id
     std::vector<std::pair<size_t, std::string>> m_glyphOf;   // overlay text index -> constraint id
     QLineEdit* m_editor = nullptr;

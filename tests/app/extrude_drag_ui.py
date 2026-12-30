@@ -1,8 +1,8 @@
 """Extrude's arrow, dragged as SolidCraft's: round steps that follow the zoom (1, 2 or 5 x 10^n near a fortieth of the view's
 half height), Alt or Ctrl for a free drag; the tip within 8 px of a flat face parallel to the profile, over it, takes that
 face's distance exactly (the face outlined while it rests there); Esc in a drag puts the value back; the operation is latched
-per side (a cut dragged on through the block's far side stays a cut; back through zero it's decided afresh); the taper handle
-beside the arrow tilts the walls in whole degrees. cleancad --no-recover --size 1400x900 --python <this>
+per side (a cut dragged on through the block's far side stays a cut; back through zero it's decided afresh); the taper is
+edited in the dialog. cleancad --no-recover --size 1400x900 --python <this>
 """
 import json
 import math
@@ -149,33 +149,11 @@ def run():
     cc.app.mouse("release", *arrow.at(-4))
     cc.app.wait(300)
 
-    # The taper handle: beside the arrow's base; dragged sideways, whole degrees.
-    st = state()
-    check("a taper handle", st.get("taper") is not None, st)
-    if st.get("taper"):
-        tx, ty = st["taper"]
-        cc.app.mouse("move", tx, ty)
-        cc.app.wait(80)
-        cc.app.mouse("press", tx, ty)
-        for k in range(1, 6):
-            cc.app.mouse("drag", tx - 6 * k, ty)
-            cc.app.wait(60)
-        cc.app.wait(200)
-        taper = cc.app.widget_text("command:taper_angle")
-        print("TAPER", taper, flush=True)
-        a = value(taper)
-        check("the taper follows the handle, in whole degrees", a is not None and a != 0 and abs(a - round(a)) < 1e-9, taper)
-        cc.app.screenshot(os.path.join(SHOTS, "extrude_drag_taper.png"))
-        # Far in: stopped short of the sides meeting (the 10 mm square's inradius 5 over the 4 mm depth: atan(0.99 * 5 / 4)).
-        for k in range(1, 8):
-            cc.app.mouse("drag", tx + 80 * k, ty)
-            cc.app.wait(40)
-        cc.app.wait(200)
-        a = value(cc.app.widget_text("command:taper_angle"))
-        limit = math.degrees(math.atan(0.99 * 5 / 4))
-        check("dragged far in: held short of closing up", a is not None and -limit - 1e-6 <= a <= -limit + 1.5, (a, -limit))
-        cc.app.mouse("release", tx + 560, ty)
-        cc.app.wait(600)
+    check("no secondary taper handle", state().get("taper") is None, state())
+    cc.app.set_widget("command:taper_angle", "3 deg")
+    cc.app.wait(350)
+    check("taper is editable in the dialog", value(cc.app.widget_text("command:taper_angle")) == 3, state())
+    cc.app.screenshot(os.path.join(SHOTS, "extrude_drag_taper.png"))
     cc.app.key("Escape")
     cc.app.wait(300)
     check("Esc closes it", not cc.app.visible_widget("command:value_box"))

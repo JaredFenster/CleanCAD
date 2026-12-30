@@ -1,7 +1,11 @@
 #include "cc/kernel/Ops.h"
 #include "cc/kernel/Faults.h"
 
+#include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
+#include <BRepPrimAPI_MakeCylinder.hxx>
+#include <BRepAlgoAPI_Splitter.hxx>
+#include <BRepBuilderAPI_MakeEdge.hxx>
 #include <Geom2d_Curve.hxx>
 #include <Geom_CylindricalSurface.hxx>
 #include <Geom_RectangularTrimmedSurface.hxx>
@@ -13,6 +17,7 @@
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Wire.hxx>
 #include <TopoDS_Edge.hxx>
+#include <TopoDS_Vertex.hxx>
 #include <cmath>
 #include <algorithm>
 #include <functional>
@@ -63,6 +68,7 @@
 
 namespace cc::kernel {
 
+bool junctionFillet(const TopoDS_Shape&, const std::vector<TopoDS_Edge>&, double, OpResult&);   // JunctionFillet.cpp
 bool knifeFillet(const TopoDS_Shape& shape, const TopoDS_Edge& E, double r, OpResult& out);   // KnifeFillet.cpp
 
 using nlohmann::json;
@@ -177,14 +183,23 @@ using FilletEdges = std::vector<std::pair<TopoDS_Edge, const json*>>;
 // One try at a fillet. mode 0: OCCT's defaults; 1: polynomial blend surfaces (ChFi3d_Polynomial) in place of the
 // rational ones; 2: looser approximation (a thin wedge's blend is long and nearly flat, its walk along the edge stops
 // short at the defaults). False when OCCT can't, or gives what isn't valid and can't be repaired.
-static bool filletTry(const TopoDS_Shape& shape, const FilletEdges& list, int mode, OpResult& out)
+static bool filletTry(const TopoDS_Shape& shape, const FilletEdges& list, int mode, OpResult& out,
+                      const TopoDS_Edge* alternate = nullptr)
 {
     try {
         BRepFilletAPI_MakeFillet mk(shape, mode == 1 ? ChFi3d_Polynomial : ChFi3d_Rational);
         if (mode == 2)
             mk.SetParams(1e-2, 1e-6, 1e-5, 1e-4, 1e-5, 1e-4);
-        for (const auto& [E, e] : list)
-            addFilletEdge(mk, E, *e);
+        if (alternate) {
+            addFilletEdge(mk, *alternate, *list.front().second);
+            const int contour = mk.Contour(*alternate);
+            for (const auto& [edge, data] : list)
+                if (!contour || mk.Contour(edge) != contour)
+                    return false;
+        } else {
+            for (const auto& [edge, data] : list)
+                addFilletEdge(mk, edge, *data);
+        }
         mk.Build();
         if (!mk.IsDone() || mk.Shape().IsNull())
             return false;
@@ -200,6 +215,201 @@ static bool filletTry(const TopoDS_Shape& shape, const FilletEdges& list, int mo
     } catch (const Standard_Failure&) {
         return false;
     }
+}
+
+// The blend builder can fail at one starting edge but follow the same
+// tangent chain successfully from another. Only constant rounds are invariant
+// to the starting parameter. Retain a failed closed contour for the junction
+// builder only when it covers every pick at the same radius.
+static bool retryContour(const TopoDS_Shape& shape, const FilletEdges& list, OpResult& out,
+                         std::vector<TopoDS_Edge>* closedContour = nullptr)
+{
+    if (list.empty() || !list[0].second->contains("r"))
+        return false;
+    for (const auto& [edge, data] : list)
+        if (!data->contains("r") || data->at("r") != list[0].second->at("r"))
+            return false;
+    try {
+        BRepFilletAPI_MakeFillet chain(shape);
+        const auto& edge = list.front().first;
+        chain.Add(edge);
+        const int id = chain.Contour(edge);
+        if (!id)
+            return false;
+        for (const auto& [picked, data] : list)
+            if (chain.Contour(picked) != id)
+                return false;
+        int tried = 0;
+        for (int i = 1; i <= chain.NbEdges(id) && tried < 3; ++i) {
+            const auto& seed = chain.Edge(id, i);
+            if (seed.IsSame(edge))
+                continue;
+            ++tried;
+            if (filletTry(shape, list, 0, out, &seed))
+                return true;
+        }
+        if (closedContour && chain.Closed(id)) {
+            std::vector<TopoDS_Edge> contour;
+            for (int i = 1; i <= chain.NbEdges(id); ++i)
+                contour.push_back(chain.Edge(id, i));
+            closedContour->swap(contour);
+        }
+    } catch (const Standard_Failure&) {
+    }
+    return false;
+}
+
+static bool roundSplitCylinder(const TopoDS_Shape& shape, const TopoDS_Shape& tool, bool onBoss,
+                               const FilletEdges& list, OpResult& out)
+{
+    try {
+        TopTools_ListOfShape args, tools;
+        args.Append(shape);
+        tools.Append(tool);
+        BRepAlgoAPI_Splitter split;
+        split.SetArguments(args);
+        split.SetTools(tools);
+        split.SetNonDestructive(true);
+        split.Build();
+        if (!split.IsDone())
+            return false;
+        TopTools_IndexedMapOfShape solids;
+        TopExp::MapShapes(split.Shape(), TopAbs_SOLID, solids);
+        if (solids.Extent() != (onBoss ? 1 : 2))
+            return false;
+        for (int i = 1; i <= solids.Extent(); ++i) {
+            TopTools_IndexedMapOfShape current;
+            TopExp::MapShapes(solids(i), TopAbs_EDGE, current);
+            FilletEdges now;
+            for (const auto& [edge, data] : list) {
+                const auto before = now.size();
+                if (current.Contains(edge))
+                    now.push_back({edge, data});
+                else
+                    for (const auto& image : split.Modified(edge))
+                        if (image.ShapeType() == TopAbs_EDGE && current.Contains(image))
+                            now.push_back({TopoDS::Edge(image), data});
+                if (before == now.size()) {
+                    now.clear();
+                    break;
+                }
+            }
+            OpResult result;
+            if (now.empty() || (!filletTry(solids(i), now, 0, result) && !retryContour(solids(i), now, result)))
+                continue;
+            Handle(BRepTools_History) history = new BRepTools_History(args, split);
+            history->Merge(result.history);
+            if (!onBoss) {
+                BRepAlgoAPI_Fuse fuse(result.shape, solids(3 - i));
+                if (!fuse.IsDone())
+                    continue;
+                history->Merge(fuse.History());
+                result.shape = fuse.Shape();
+            }
+            const double before = dressUpVolume(result.shape);
+            result.shape = unifyFaces(result.shape, history);
+            TopTools_IndexedMapOfShape joined;
+            TopExp::MapShapes(result.shape, TopAbs_SOLID, joined);
+            if (joined.Extent() != 1 || !BRepCheck_Analyzer(result.shape).IsValid() ||
+                std::abs(dressUpVolume(result.shape) - before) > 1e-6 * std::max(1., std::abs(before)))
+                continue;
+            result.history = history;
+            out = result;
+            return true;
+        }
+    } catch (const Standard_Failure&) {
+    }
+    return false;
+}
+
+// Work around an interrupted seam on a cylindrical boss. When a tangent
+// contour runs into that seam OCCT can return a "valid" solid with the
+// entire boss missing. Split off the actual material of the boss, round the
+// web, then reunite the two. For an edge on the boss itself a second
+// generator suffices to keep the periodic wire closed.
+static bool splitCylinderTry(const TopoDS_Shape& shape, const FilletEdges& list, OpResult& out, bool& protectBoss,
+                             bool awayFromSeam = false)
+{
+    if (list.empty() || std::any_of(list.begin(), list.end(), [](const auto& p) { return !p.second->contains("r"); }))
+        return false;
+    try {
+        for (TopExp_Explorer fx(shape, TopAbs_FACE); fx.More(); fx.Next()) {
+            const auto& face = TopoDS::Face(fx.Current());
+            if (BRepAdaptor_Surface(face, false).GetType() != GeomAbs_Cylinder)
+                continue;
+            TopTools_MapOfShape seams;
+            for (TopExp_Explorer x(face, TopAbs_EDGE); x.More(); x.Next())
+                if (BRep_Tool::IsClosed(TopoDS::Edge(x.Current()), face))
+                    seams.Add(x.Current());
+            if (!awayFromSeam && seams.Extent() < 2)
+                continue;
+            TopTools_IndexedMapOfShape rim, ends;
+            TopExp::MapShapes(face, TopAbs_EDGE, rim);
+            const bool onBoss = std::any_of(list.begin(), list.end(), [&](const auto& p) { return rim.Contains(p.first); });
+            BRepAdaptor_Surface surface(face);
+            const double lo = surface.FirstVParameter(), hi = surface.LastVParameter();
+            if (onBoss) {
+                if (awayFromSeam)
+                    continue;
+                const double u = (surface.FirstUParameter() + surface.LastUParameter()) / 2;
+                const auto tool = BRepBuilderAPI_MakeEdge(surface.Value(u, lo), surface.Value(u, hi)).Edge();
+                if (roundSplitCylinder(shape, tool, true, list, out))
+                    return true;
+                continue;
+            }
+
+            if (awayFromSeam) {
+                // The other side of the web can end on a short generator
+                // instead of the seam. Only retry after normal rounds fail.
+                if ((face.Orientation() == TopAbs_FORWARD) != surface.Cylinder().Direct())
+                    continue;
+                for (const auto& edge : rim) {
+                    const auto& e = TopoDS::Edge(edge);
+                    if (seams.Contains(e) || BRep_Tool::Degenerated(e))
+                        continue;
+                    const BRepAdaptor_Curve line(e);
+                    if (line.GetType() == GeomAbs_Line && line.LastParameter() - line.FirstParameter() < hi - lo - Precision::Confusion())
+                        TopExp::MapShapes(e, TopAbs_VERTEX, ends);
+                }
+            } else {
+                for (const auto& seam : seams)
+                    TopExp::MapShapes(seam, TopAbs_VERTEX, ends);
+            }
+            if (ends.IsEmpty())
+                continue;
+            BRepFilletAPI_MakeFillet chain(shape);
+            bool meetsBoss = false;
+            for (const auto& [edge, data] : list) {
+                chain.Add(edge);
+                const int id = chain.Contour(edge);
+                if (id && (ends.Contains(chain.FirstVertex(id)) || ends.Contains(chain.LastVertex(id)))) {
+                    meetsBoss = true;
+                    break;
+                }
+            }
+            if (!meetsBoss)
+                continue;
+            if (!awayFromSeam)
+                protectBoss = true;   // an unprotected round here may erase the boss
+            const auto cyl = surface.Cylinder();
+            const auto axis = cyl.Axis();
+            const auto start = axis.Location().Translated(gp_Vec(axis.Direction()) * (lo - 1));
+            // Match the boss seam first. An arbitrary seam can split the
+            // previous round and leave crossed wires when rejoining. If the
+            // new round itself ends on the seam, try the two sides of the
+            // cylinder away from that contact, then the original default.
+            const auto& frame = cyl.Position();
+            for (const auto& x : {frame.XDirection(), frame.YDirection(), frame.YDirection().Reversed(),
+                                  gp_Ax2(start, axis.Direction()).XDirection()}) {
+                const gp_Ax2 placement(start, axis.Direction(), x);
+                const auto tool = BRepPrimAPI_MakeCylinder(placement, cyl.Radius(), hi - lo + 2).Shape();
+                if (roundSplitCylinder(shape, tool, false, list, out))
+                    return true;
+            }
+        }
+    } catch (const Standard_Failure&) {
+    }
+    return false;
 }
 
 // Fillets try harder before giving up (a thin knife edge trips OCCT's defaults where the round fits): the edges
@@ -218,19 +428,31 @@ OpResult fillet(const OpRequest& req)
     }
     const bool quick = req.params.value("quick", false);
     OpResult r;
-    for (int mode : {0, 1, 2}) {
+    bool protectBoss = false;
+    if (!quick && !laws && splitCylinderTry(shape, list, r, protectBoss))
+        return r;
+    std::vector<TopoDS_Edge> closedContour;
+    for (int mode = 0; !protectBoss && mode < 3; ++mode) {
         if (filletTry(shape, list, mode, r))
             return r;
         if (quick)
             break;
+        if (mode == 0 && retryContour(shape, list, r, &closedContour))
+            return r;
     }
+    const bool chord = req.params.value("chord", false);
+    if (!quick && !laws && !protectBoss && closedContour.empty() && splitCylinderTry(shape, list, r, protectBoss, true))
+        return r;
+    if (!chord && !closedContour.empty() &&
+        junctionFillet(shape, closedContour, list.front().second->at("r").get<double>(), r))
+        return r;
+
     // A plain round on a knife edge OCCT can't make (the ball rolls back far along a curving wedge, past the faces at the
     // edge's ends): built by construction, as Fusion's comes out (KnifeFillet.cpp).
-    const bool chord = req.params.value("chord", false);
     auto knife = [&](const TopoDS_Shape& on, const TopoDS_Edge& E, const json& e, OpResult& step) {
         return !chord && e.contains("r") && !e.contains("r1") && !e.contains("law") && knifeFillet(on, E, e["r"].get<double>(), step);
     };
-    if (!quick && list.size() == 1 && knife(shape, list[0].first, *list[0].second, r))
+    if (!quick && !protectBoss && list.size() == 1 && knife(shape, list[0].first, *list[0].second, r))
         return r;
     if (!quick && list.size() > 1 && !laws) {
         TopoDS_Shape cur = shape;
@@ -238,19 +460,27 @@ OpResult fillet(const OpRequest& req)
         bool ok = true;
         for (const auto& [E, e] : list) {
             FilletEdges now;
-            if (h.IsNull() || (!h->IsRemoved(E) && h->Modified(E).IsEmpty())) {
-                now.push_back({E, e});
-            } else {
+            // OCCT can report an untouched edge as removed when a neighbouring
+            // face was rebuilt. Trust membership in the current solid first,
+            // and use its oriented edge just as a fresh pick would.
+            TopTools_IndexedMapOfShape current;
+            TopExp::MapShapes(cur, TopAbs_EDGE, current);
+            if (const int i = current.FindIndex(E)) {
+                now.push_back({TopoDS::Edge(current(i)), e});
+            } else if (!h.IsNull()) {
                 for (const TopoDS_Shape& m : h->Modified(E))
-                    if (m.ShapeType() == TopAbs_EDGE)
-                        now.push_back({TopoDS::Edge(m), e});
+                    if (const int i = current.FindIndex(m))
+                        now.push_back({TopoDS::Edge(current(i)), e});
             }
             OpResult step;
-            bool done = false;
-            for (int mode = 0; mode < 3 && !done && !now.empty(); ++mode)
+            bool protectStep = false;
+            bool done = splitCylinderTry(cur, now, step, protectStep);
+            for (int mode = 0; mode < 3 && !protectStep && !done && !now.empty(); ++mode)
                 done = filletTry(cur, now, mode, step);
-            if (!done && now.size() == 1)
-                done = knife(cur, now[0].first, *now[0].second, step);
+            if (!done && !protectStep)
+                done = splitCylinderTry(cur, now, step, protectStep, true);
+            if (!done && !protectStep && now.size() == 1)
+                done = retryContour(cur, now, step) || knife(cur, now[0].first, *now[0].second, step);
             if (!done) {
                 ok = false;
                 break;

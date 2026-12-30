@@ -1,5 +1,6 @@
 #include "cc/ui/ChangeReviewPanel.h"
 #include "cc/ui/MainWindow.h"
+#include "cc/ui/Theme.h"
 #include "cc/doc/ChangeReview.h"
 #include "cc/doc/Document.h"
 #include "cc/doc/Interference.h"
@@ -118,7 +119,7 @@ public:
                             if (!o.mesh) continue;
                             for (int row = 0; row < 3; ++row) for (int col = 0; col < 4; ++col)
                                 o.transform(row, col) = float(item.place.Value(row + 1, col + 1));
-                            o.color = unchanged ? QColor(145, 151, 158) : old ? QColor(214, 92, 92) : QColor(67, 176, 133);
+        o.color = unchanged ? theme::kReviewUnchanged : old ? theme::kReviewRemoved : theme::kReviewAdded;
                             o.opacity = old ? .35f : unchanged ? .3f : .85f; o.pickable = false;
                             work->objects.push_back(std::move(o));
                         }

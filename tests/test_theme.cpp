@@ -143,6 +143,8 @@ TEST_CASE("theme: the view's meanings never follow the body or the accent")
             CHECK(p.canvasTop == r.canvasTop);
             CHECK(p.canvasBottom == r.canvasBottom);
             CHECK(p.manipulator == r.manipulator);
+            CHECK(p.previewCut == r.previewCut);
+            CHECK(p.previewCutEdge == r.previewCutEdge);
         }
     }
 }

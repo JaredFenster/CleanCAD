@@ -285,6 +285,80 @@ TEST_CASE("tangent circles keep their side; a line tangent to a circle")
     CHECK(l.y(e0) == Approx(5));
 }
 
+TEST_CASE("dragging past a tangent contact cannot reverse the segment")
+{
+    Builder b;
+    const auto a = b.pt(0, 5), p = b.pt(12, 5), centre = b.pt(0, 0);
+    const auto line = b.line(a, p), circle = b.circle(centre, 5);
+    b.con(ConstraintType::Fix, {circle});
+    b.con(ConstraintType::Fix, {a});
+    b.con(ConstraintType::Tangent, {line, circle});
+    REQUIRE(solve(b.s).ok);
+    SolveOptions options;
+    options.drag = {{p, 9, 12}};
+    REQUIRE(solve(b.s, options).ok);
+    CHECK(b.x(p) == Approx(9).margin(1e-7));
+    CHECK(b.y(p) == Approx(5).margin(1e-7));
+    options.drag = {{p, -20, 5}};
+    for (int frame = 0; frame < 5; ++frame) {
+        REQUIRE(solve(b.s, options).ok);
+        CHECK(b.x(p) > 0);
+        CHECK(b.y(p) == Approx(5).margin(1e-6));
+    }
+    options.drag = {{p, 18, 5}};
+    REQUIRE(solve(b.s, options).ok);
+    CHECK(b.x(p) == Approx(18).margin(1e-4));
+}
+
+TEST_CASE("a diameter constrains an oblique corner without shortening its centerline")
+{
+    Builder b;
+    const auto guide = b.line(b.pt(0, 0), b.pt(3, 4));
+    const auto low = b.pt(-21, -28), high = b.pt(21, 28), mid = b.pt(0, 0);
+    const auto axis = b.line(low, high);
+    b.s.curves.back().centerline = true;
+    const auto top = b.pt(11, -2), corner = b.pt(5, -10), side = b.line(top, corner);
+    b.con(ConstraintType::Fix, {guide});
+    b.con(ConstraintType::Fix, {mid});
+    b.con(ConstraintType::Midpoint, {mid, axis});
+    b.con(ConstraintType::Parallel, {axis, guide});
+    b.con(ConstraintType::Parallel, {side, axis});
+    b.dim(DimensionType::Distance, {side, axis}, 20);
+    b.s.dimensions.back().doubled = true;
+    REQUIRE(solve(b.s).ok);
+    SolveOptions opts;
+    // The cursor wobbles across the track, including a purely lateral pull.
+    for (double along : {4., -3., -3., 1., 0.}) {
+        opts.drag = {{corner, 5 + .6 * along + 1.6, -10 + .8 * along - 1.2}};
+        REQUIRE(solve(b.s, opts).ok);
+        CHECK(b.x(corner) == Approx(5 + .6 * along).margin(1e-7));
+        CHECK(b.y(corner) == Approx(-10 + .8 * along).margin(1e-7));
+        CHECK(b.x(top) == Approx(11).margin(1e-7));
+        CHECK(b.y(top) == Approx(-2).margin(1e-7));
+        CHECK(b.x(high) == Approx(21).margin(1e-7));
+        CHECK(b.y(high) == Approx(28).margin(1e-7));
+    }
+}
+
+TEST_CASE("a free drag holds the cursor exactly and is stable at rest")
+{
+    Builder b;
+    const auto a = b.pt(0, 0), p = b.pt(10, 0);
+    const auto line = b.line(a, p);
+    b.con(ConstraintType::Horizontal, {line});
+    b.dim(DimensionType::Distance, {line}, 10);
+    REQUIRE(solve(b.s).ok);
+    SolveOptions options;
+    options.drag = {{p, 14, 8}};
+    for (int frame = 0; frame < 5; ++frame) {
+        REQUIRE(solve(b.s, options).ok);
+        CHECK(b.x(p) == Approx(14).margin(1e-8));
+        CHECK(b.y(p) == Approx(8).margin(1e-8));
+        CHECK(b.x(a) == Approx(4).margin(1e-8));
+        CHECK(b.y(a) == Approx(8).margin(1e-8));
+    }
+}
+
 TEST_CASE("dragging moves the dragged point as far as the constraints allow")
 {
     Builder b;
@@ -311,6 +385,63 @@ TEST_CASE("dragging moves the dragged point as far as the constraints allow")
         REQUIRE(solve(c.s, o).ok);
     CHECK(c.x(q) == Approx(0).margin(1e-6));
     CHECK(c.y(q) == Approx(10));
+}
+
+TEST_CASE("a translated selection shares the motion allowed by external constraints")
+{
+    Builder b;
+    const auto a = b.pt(2, 3), e = b.pt(12, 3), centre = b.pt(12, 8), end = b.pt(17, 8);
+    const auto line = b.line(a, e);
+    const auto arc = b.arc(centre, e, end);
+    const auto circle = b.circle(b.pt(5, 8), 2);
+    const auto other = b.pt(17, 8);
+    b.con(ConstraintType::Tangent, {line, arc});
+    b.con(ConstraintType::Coincident, {end, other});
+    b.con(ConstraintType::Horizontal, {a, b.pt(-5, 3)});
+    b.con(ConstraintType::Fix, {b.s.points.back().id});
+    REQUIRE(solve(b.s).ok);
+    SolveOptions o;
+    o.translateTogether = true;
+    o.fixedRadii = {circle};
+    const auto ctr = b.s.curve(circle)->center;
+    o.drag = {{a, 11, 10}, {e, 21, 10}, {centre, 21, 15}, {end, 26, 15}, {ctr, 14, 15}};
+    REQUIRE(solve(b.s, o).ok);
+    CHECK(b.x(a) == Approx(11).margin(1e-6));
+    CHECK(b.y(a) == Approx(3).margin(1e-6));
+    CHECK(b.x(e) - b.x(a) == Approx(10));
+    CHECK(b.y(centre) - b.y(a) == Approx(5));
+    CHECK(b.x(other) == Approx(26).margin(1e-6));
+    CHECK(b.y(other) == Approx(8).margin(1e-6));
+    CHECK(b.x(ctr) == Approx(14).margin(1e-6));
+    CHECK(b.s.curve(circle)->radius == Approx(2));
+    b.con(ConstraintType::Fix, {other});
+    o.drag = {{a, 22, 3}, {e, 32, 3}, {end, 37, 8}};
+    REQUIRE(solve(b.s, o).ok);
+    CHECK(b.x(a) == Approx(11).margin(1e-6));
+    CHECK(b.x(e) == Approx(21).margin(1e-6));
+}
+
+TEST_CASE("outer tangent distances drive the far side of an arc")
+{
+    for (int target = 0; target < 3; ++target) {
+        Builder b;
+        const auto center = b.pt(20, 0);
+        const auto arc = b.arc(center, b.pt(25, 0), b.pt(20, 5));
+        b.dim(DimensionType::Radius, {arc}, 5);
+        const auto p = b.pt(0, 0);
+        const auto ref = target == 0 ? p : target == 1 ? b.line(p, b.pt(0, 20)) : b.circle(p, 3);
+        b.con(ConstraintType::Fix, {ref});
+        b.con(ConstraintType::Horizontal, {center, p});
+        b.dim(DimensionType::Distance, {ref, arc}, 32);
+        auto& d = b.s.dimensions.back();
+        d.edge = 2;
+        CHECK(measure(b.s, d) == Approx(target == 2 ? 12 : 15));
+        d.side = Dimension::OutsideSpan;
+        CHECK(measure(b.s, d) == Approx(target == 2 ? 28 : 25));
+        REQUIRE(solve(b.s).ok);
+        CHECK(b.x(center) == Approx(target == 2 ? 24 : 27).margin(1e-6));
+        CHECK(measure(b.s, b.s.dimensions.back()) == Approx(32));
+    }
 }
 
 TEST_CASE("a big sketch solves fast")

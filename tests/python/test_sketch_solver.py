@@ -83,3 +83,102 @@ def test_shrinking_a_circle_to_nothing_is_refused():
         s.set_dimension(rad, "0 mm")
     assert s.points == before
     assert next(k for k in s.curves if k["id"] == str(c))["radius"] == pytest.approx(10)
+
+
+def test_new_section_gets_a_local_scale_after_an_earlier_dimension():
+    d, s = new()
+    first = s.line((2, 0), (12, 0))
+    s.length(first, 10)
+    bottom, right, top, left = s.rect((40, 0), (50, 5))
+    s.length(bottom, 40)
+    assert math.dist(s.points[bottom.p0], s.points[bottom.p1]) == pytest.approx(40)
+    assert math.dist(s.points[right.p0], s.points[right.p1]) == pytest.approx(20)
+    assert s.points[first.p0] == pytest.approx((2, 0))
+    assert s.points[first.p1] == pytest.approx((12, 0))
+    s.length(right, 7)
+    assert math.dist(s.points[bottom.p0], s.points[bottom.p1]) == pytest.approx(40)
+    assert math.dist(s.points[right.p0], s.points[right.p1]) == pytest.approx(7)
+
+
+@pytest.mark.parametrize("pick", ["line", "points", "parallel lines"])
+def test_height_can_grow_past_a_short_fillet_step(pick, tmp_path):
+    d = cc.Design("Shoulder", show=False)
+    s = d.sketch("Step", "XZ")
+    axis = s.line((0, -50), (0, 50), construction=True, hold=True)
+    top = s.line((0, 3.5), (42.5, 3.5))
+    a = s.arc((42.5, 2), (44, 2), top.p1)
+    short = s.line(a.start, (44, 0))
+    b = s.arc((45.5, 0), short.p1, (45.5, -1.5))
+    shelf = s.line(b.end, (66, -1.5))
+    side = s.line(shelf.p1, (66, -13.5))
+    base = s.line(side.p1, (0, -13.5))
+    s.horizontal(top)
+    s.tangent(top, a)
+    s.tangent(a, short)
+    s.tangent(short, b)
+    s.tangent(b, shelf)
+    s.vertical(short)
+    s.horizontal(shelf)
+    s.perpendicular(side, shelf)
+    s.perpendicular(side, base)
+    s.coincident(base.p1, axis)
+    s.equal(a, b)
+    s.radius(a, 1.5)
+    s.distance(side, axis, value=66)
+    s.distance(short, axis, value=44)
+
+    # Sharing the increase across both ends would collapse the short line.
+    # The base is free to move by the full amount.
+    before = s.points
+    refs = {"line": [side], "points": [side.p0, side.p1], "parallel lines": [shelf, base]}
+    dim = s.distance(*refs[pick], value=30)
+
+    def check_height(sk, height):
+        assert sk.status()["solved"]
+        measurement = sk.dimensions[-1]
+        assert not measurement["driven"] and measurement["param"] == dim
+        assert measurement["value"] == pytest.approx(height)
+        points = sk.points
+        assert points[side.p0][1] - points[side.p1][1] == pytest.approx(height)
+        for point in (short.p0, short.p1, shelf.p0, shelf.p1):
+            assert points[point] == pytest.approx(before[point], abs=1e-6)
+
+    check_height(s, 30)
+    s.set_dimension(dim, 45)
+    check_height(s, 45)
+    d.set(**{dim: "60 mm"})
+    check_height(s, 60)
+    path = str(tmp_path / "step.ccd")
+    d.save(path)
+    check_height(cc.open(path, show=False).sketch_of("Step"), 60)
+
+
+def test_tangent_direction_survives_new_dimension_edits_and_drags():
+    d, s = new()
+    arc = s.arc((-17, 12), (-21, 15), (-17, 7))
+    left = s.line(arc.start, (-15, 23))
+    base = s.line(arc.end, (1, 7))
+    s.horizontal(base)
+    s.tangent(left, arc)
+    s.tangent(arc, base)
+
+    def check_contacts():
+        q = s.points
+        for line, side in [(left, -1), (base, 1)]:
+            x, y = q[line.p0]
+            dx, dy = q[line.p1][0] - x, q[line.p1][1] - y
+            ox, oy = q[arc.center][0] - x, q[arc.center][1] - y
+            assert side * (dx*oy - dy*ox) > 0
+            assert abs(dx*ox + dy*oy) < 1e-5
+        assert s.status()["solved"]
+
+    check_contacts()
+    size = s.length(left, 45)  # Previously reversed the bottom contact.
+    assert math.dist(s.points[left.p0], s.points[left.p1]) == pytest.approx(45)
+    check_contacts()
+    for v in (16, 60, 12):
+        s.set_dimension(size, v)
+        check_contacts()
+    for target in ((2, 40), (-18, 7), (-23, -40), (-100, -100), (30, 3)):
+        s.drag(left.p1, target)
+        check_contacts()

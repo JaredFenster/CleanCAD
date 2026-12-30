@@ -7,6 +7,15 @@ the initial public release; it does not claim every platform or workflow is cove
 
 ## Reproduce
 
+The [1.1.0 release](releases/1.1.0.md) adds checks for sketch selection, snapping, the clipboard,
+dragging, dimensions, extrusion profiles, hole depths and fillet groups. The desktop workflow runs
+these checks on Windows and Linux before publishing the two downloads. Run the same group locally
+from the source directory with a configured build as follows.
+
+```sh
+python scripts/test.py --build-dir build/release --tests test_fillet_groups test_hole_extents test_junction_fillet test_midline_profiles test_sketch_solver test_sketch_policy test_sketch_tools sketch_similar_ui sketch_workflow_ui slot_snap_ui sketch_support_ui sketch_clipboard_ui sketch_group_drag_ui dimension_placement_ui hole_depth_ui tangent_span_ui
+```
+
 For the 1.0.1 material rendering changes, see the
 [rendering validation report](benchmarks/material-rendering-validation.md). The desktop workflow
 also runs the new navigation, close-zoom color and live-refinement regressions on Windows D3D11

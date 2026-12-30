@@ -40,6 +40,10 @@ struct SolveOptions {
     // SolveResult::flipped), stepped there from the values it measures now (a step that fails is
     // halved, one that works doubled), so it keeps its shape and stays on its branch. Not for drags.
     bool continuation = false;
+    // Group drag uses one translation for all target points. Selected circle
+    // and ellipse radii can also be held constant for just this solve.
+    bool translateTogether = false;
+    std::vector<std::string> fixedRadii;
 };
 
 struct SolveResult {
@@ -71,6 +75,9 @@ struct SolveResult {
 // Solves in place: positions, radii and branch flips are updated (also when it fails: the
 // result is then the closest it got). Driven dimensions get their measured values.
 SolveResult solve(Sketch& sketch, const SolveOptions& options = {});
+
+// Compare two poses of the same sketch, including a section scale used to seed an edit.
+bool changesTangent(const Sketch& from, const Sketch& to);
 
 // The signs that say which way round a sketch is (SolidCraft's orientation keeping): each
 // line-line corner's turn, each triangle of lines and point-to-point distances, a point's side of

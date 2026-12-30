@@ -429,6 +429,11 @@ void meshRibbonsFinely(const TopoDS_Shape& shape, double linDefl, const Tessella
 // of a fillet. Matching normals alone also hid every spline fillet's outline.
 bool isJoinOfOneSurface(const TopoDS_Edge& edge, const TopoDS_Face& a, const TopoDS_Face& b)
 {
+    // A closed ring between distinct faces is a real selectable boundary,
+    // even for coaxial patches with identical curvature. A face's own seam
+    // has already been discarded by the caller.
+    if (BRep_Tool::IsClosed(edge))
+        return false;
     BRepAdaptor_Surface sa(a), sb(b);
     if (sa.GetType() != GeomAbs_BSplineSurface || sb.GetType() != GeomAbs_BSplineSurface)
         return false;

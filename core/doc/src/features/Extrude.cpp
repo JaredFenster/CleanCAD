@@ -44,7 +44,9 @@
 //
 // Faces are named "<f>:side.<curve id>", "<f>:start" and "<f>:end" (docs/phase4/NAMING.md).
 
-#include "Common.h"
+#include "Extent.h"
+#include "cc/doc/ExtrudeProfiles.h"
+#include <BRepAlgoAPI_Cut.hxx>
 
 #include "cc/doc/Definition.h"
 
@@ -80,6 +82,56 @@
 #include <cmath>
 #include <optional>
 #include <set>
+
+namespace cc::doc {
+
+gp_Dir extrudeFaceNormal(const TopoDS_Face& face)
+{
+    const BRepAdaptor_Surface surface(face, false);
+    if (surface.GetType() != GeomAbs_Plane)
+        throw FeatureError("'profiles': a face to extrude must be planar");
+    const gp_Pln plane = surface.Plane();
+    gp_Dir normal = plane.Axis().Direction();
+    if (!plane.Direct())
+        normal.Reverse();
+    if (face.Orientation() == TopAbs_REVERSED)
+        normal.Reverse();
+    return normal;
+}
+
+std::vector<TopoDS_Face> outsideProfiles(const ModelState& state, const TopoDS_Face& face, const Json& sketches)
+{
+    if (sketches.empty())
+        return {face};
+    TopTools_ListOfShape args, tools;
+    args.Append(face);
+    const auto plane = BRepAdaptor_Surface(face, false).Plane();
+    for (const auto& id : sketches) {
+        const auto it = state.sketches.find(id.get<std::string>());
+        if (it == state.sketches.end() || !it->second || it->second->profiles.empty())
+            throw FeatureError("The sketch dividing this face has no closed regions. Repair it or reselect the face.");
+        const auto& sk = *it->second;
+        if (!plane.Axis().Direction().IsParallel(sk.frame.Direction(), 1e-8) || plane.Distance(sk.frame.Location()) > 1e-6)
+            throw FeatureError("The sketch dividing this face has moved off its plane.");
+        for (const Profile& p : sk.profiles)
+            tools.Append(p.face);
+    }
+    BRepAlgoAPI_Cut cut;
+    cut.SetArguments(args);
+    cut.SetTools(tools);
+    cut.SetNonDestructive(true);
+    cut.Build();
+    if (!cut.IsDone() || cut.HasErrors())
+        throw FeatureError("Could not split the face along the sketch contours.");
+    std::vector<TopoDS_Face> regions;
+    for (TopExp_Explorer it(cut.Shape(), TopAbs_FACE); it.More(); it.Next())
+        regions.push_back(TopoDS::Face(it.Current()));
+    if (regions.empty())
+        throw FeatureError("No face area remains outside the sketch contours.");
+    return regions;
+}
+
+} // namespace cc::doc
 
 namespace cc::doc::features {
 
@@ -139,7 +191,8 @@ NamedShape taper(const NamedShape& prism, double angle, const gp_Pnt& origin, co
 }
 
 // A big face on the surface of an "up to" object: a plane, or a face's surface.
-TopoDS_Face targetFace(BuildContext& ctx, const Json& to, const gp_Dir& n, double size)
+TopoDS_Face targetFace(BuildContext& ctx, const Json& to, const gp_Dir& n, double size,
+                       std::optional<gp_Pnt> nearPoint = std::nullopt)
 {
     gp_Pln pln;
     bool planar = false;
@@ -190,8 +243,8 @@ TopoDS_Face targetFace(BuildContext& ctx, const Json& to, const gp_Dir& n, doubl
     }
     (void)planar;
     double cu, cv;
-    ElSLib::Parameters(pln, pln.Location(), cu, cv);
-    return BRepBuilderAPI_MakeFace(pln, -size, size, -size, size).Face();
+    ElSLib::Parameters(pln, nearPoint.value_or(pln.Location()), cu, cv);
+    return BRepBuilderAPI_MakeFace(pln, cu - size, cu + size, cv - size, cv + size).Face();
 }
 
 
@@ -225,19 +278,6 @@ gp_Pnt pointInside(const TopoDS_Face& f)
 }
 
 // A planar face's outward normal (as the solid it bounds sees it).
-gp_Dir outwardNormal(const TopoDS_Face& f)
-{
-    BRepAdaptor_Surface s(f, false);
-    if (s.GetType() != GeomAbs_Plane)
-        throw FeatureError("'profiles': a face to extrude must be planar");
-    gp_Dir n = s.Plane().Axis().Direction();
-    if (!s.Plane().Direct())   // (a mirrored face: its plane's frame left-handed, its normal the other way)
-        n.Reverse();
-    if (f.Orientation() == TopAbs_REVERSED)
-        n.Reverse();
-    return n;
-}
-
 // The region a planar face's outline offset by `off` encloses (+ outward, - inward; its holes
 // the other way): the biggest loop less the others. Null when an inward offset leaves nothing.
 TopoDS_Shape offsetRegion(const TopoDS_Face& f, double off)
@@ -321,6 +361,34 @@ TopoDS_Face movedFace(const TopoDS_Face& f, const gp_Vec& v)
 
 } // namespace
 
+TopoDS_Shape firstPiece(const TopoDS_Shape& split, const gp_Pnt& start, const gp_Vec& direction)
+{
+    TopoDS_Shape piece;
+    double best = 1e300;
+    for (const TopoDS_Shape& sol : solidsOf(split)) {
+        double lo = 1e300;
+        for (TopExp_Explorer ex(sol, TopAbs_VERTEX); ex.More(); ex.Next())
+            lo = std::min(lo, gp_Vec(start, BRep_Tool::Pnt(TopoDS::Vertex(ex.Current()))).Dot(direction));
+        if (lo < best) {
+            best = lo;
+            piece = sol;
+        }
+    }
+    return piece;
+}
+
+NamedShape holeDepthLimit(BuildContext& ctx, const Json& to, const gp_Pnt& start, const gp_Dir& dir, double reach)
+{
+    const TopoDS_Face face = targetFace(ctx, to, dir, 4 * reach, start);
+    // A half space alone would keep the entire drill for targets behind or parallel to it.
+    BRepIntCurveSurface_Inter crossing;
+    crossing.Init(face, gp_Lin(start, dir), 1e-7);
+    for (; crossing.More(); crossing.Next())
+        if (crossing.W() > 1e-7)
+            return halfSpace(face, start, ctx.feature.id + ":floor");
+    throw FeatureError("'to': pick a surface or point ahead of the hole in the drilling direction");
+}
+
 FeatureType makeExtrudeType()
 {
     FeatureType t;
@@ -387,6 +455,10 @@ FeatureType makeExtrudeType()
         std::vector<std::string> refs;
         if (data.contains("profiles") && data["profiles"].contains("sketch"))
             refs.push_back(data["profiles"]["sketch"].get<std::string>());
+        if (data.contains("profiles"))
+            for (const auto& group : data["profiles"].value("outside", Json::array()))
+                for (const auto& id : group)
+                    refs.push_back(id.get<std::string>());
         if (data.contains("profiles2") && data["profiles2"].is_array())
             for (const Json& s2 : data["profiles2"])
                 if (s2.is_object() && s2.contains("sketch") && s2["sketch"].is_string())
@@ -456,20 +528,28 @@ FeatureType makeExtrudeType()
             haveNormal = true;
         }
         if (spec.contains("faces")) {
-            for (const auto& h : ctx.resolve(spec["faces"], "profiles")) {
-                if (h.kind != RefKind::Face)
-                    throw FeatureError("'profiles': give faces (planar ones) or sketch regions");
-                const auto topo = h.body->topology();
-                for (int i : h.topo) {
-                    Profile p;
-                    p.face = TopoDS::Face(topo->faces(i + 1));
-                    const gp_Dir fn = outwardNormal(p.face);
-                    if (!haveNormal) {
-                        normal = fn;
-                        planeAt = pointInside(p.face);
-                        haveNormal = true;
+            const Json outside = spec.value("outside", Json::array());
+            for (size_t index = 0; index < spec["faces"].size(); ++index) {
+                const Json exclusions = index < outside.size() ? outside[index] : Json::array();
+                for (const auto& h : ctx.resolve(Json::array({spec["faces"][index]}), "profiles")) {
+                    if (h.kind != RefKind::Face)
+                        throw FeatureError("'profiles': give faces (planar ones) or sketch regions");
+                    const auto topo = h.body->topology();
+                    for (int i : h.topo) {
+                        Profile p;
+                        p.face = TopoDS::Face(topo->faces(i + 1));
+                        const gp_Dir fn = extrudeFaceNormal(p.face);
+                        if (!haveNormal) {
+                            normal = fn;
+                            planeAt = pointInside(p.face);
+                            haveNormal = true;
+                        }
+                        for (const auto& region : outsideProfiles(ctx.state, p.face, exclusions)) {
+                            Profile selected;
+                            selected.face = region;
+                            profiles.push_back(std::move(selected));
+                        }
                     }
-                    profiles.push_back(p);
                 }
             }
             if (profiles.empty())
@@ -493,7 +573,7 @@ FeatureType makeExtrudeType()
                         for (int i : h.topo) {
                             Profile pr;
                             pr.face = TopoDS::Face(topo->faces(i + 1));
-                            outwardNormal(pr.face);   // (planar, or an error)
+                            extrudeFaceNormal(pr.face);   // (planar, or an error)
                             profiles.push_back(pr);
                         }
                     }
@@ -708,19 +788,7 @@ FeatureType makeExtrudeType()
                 // A boss: the extrusion up to the bodies (the piece that starts at the profile);
                 // a cut: through the first one it goes into.
                 const NamedShape split = booleanNamed(removal ? BoolOp::Common : BoolOp::Cut, tool, stops, fid);
-                // The piece nearest the start along the way (a boss: the one at the profile; a
-                // cut: the first material it goes into, even across a gap).
-                TopoDS_Shape piece;
-                double best = 1e300;
-                for (const TopoDS_Shape& sol : solidsOf(split.shape)) {
-                    double lo = 1e300;
-                    for (TopExp_Explorer ex(sol, TopAbs_VERTEX); ex.More(); ex.Next())
-                        lo = std::min(lo, gp_Vec(s0, BRep_Tool::Pnt(TopoDS::Vertex(ex.Current()))).Dot(v));
-                    if (lo < best) {
-                        best = lo;
-                        piece = sol;
-                    }
-                }
+                const TopoDS_Shape piece = firstPiece(split.shape, s0, v);
                 if (piece.IsNull()) {
                     if (perProfile)
                         continue;   // this profile meets nothing: the others go on

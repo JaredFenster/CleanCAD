@@ -129,6 +129,75 @@ try:
     cc.app.wait(500)
     checks["back in reach: nothing red"] = not editor().get("failed")
     cc.app.finish_sketch()
+
+    # A height beside a short step: the two offsets hold the widths, while
+    # the lower edge can travel down to give the requested height.
+    d = cc.Design("Height")
+    s = d.sketch("Step", "XY")
+    axis = s.line((0, -45), (0, 45), hold=True, construction=True)
+    short, shelf, side, base = s.polyline((20, 2), (20, 0), (39, 0), (39, -12), (0, -12))
+    s.vertical(short)
+    s.horizontal(shelf)
+    s.vertical(side)
+    s.horizontal(base)
+    s.coincident(base.p1, axis)
+    s.distance(side, axis, value=39)
+    s.distance(short, axis, value=20)
+    cc.app.view("top")
+    cc.app.edit_sketch(s)
+    cc.app.wait(450)
+    cc.app.sketch_tool("dimension")
+    click(39, -6)
+    click(48, -7)
+    cc.app.type("30")
+    cc.app.key("Return")
+    cc.app.wait(200)
+    height = s.dimensions[-1]
+    checks["typed height drives without a preliminary drag"] = (
+        height["refs"] == [str(side)] and not height["driven"] and abs(height["value"] - 30) < 1e-6)
+    checks["short step survives height change"] = abs(s.points[short.p0][1] - s.points[short.p1][1] - 2) < 1e-6
+    cc.app.key("Escape")
+    cc.app.finish_sketch()
+
+    # The two sides get their directions from different reference lines.
+    # Changing the right-hand relation is enough. Leave its length driving.
+    d = cc.Design("Parallel sides")
+    s = d.sketch("Sides", "XY")
+    fixed = s.line((-30, 0), (-25, 20), hold=True)
+    left = s.line((-15, 0), (-10, 20))
+    right = s.line((10, 0), (10, 20))
+    base = s.line((0, -10), (20, -10), hold=True)
+    s.parallel(left, fixed)
+    s.perpendicular(right, base)
+    block = s._data()["constraints"][-1]["id"]
+    s.length(right, "20 mm")
+    before = s._data()
+    cc.app.edit_sketch(s)
+    cc.app.view("top")
+    cc.app.fit()
+    cc.app.wait(450)
+    menu = "sketch:parallel_conflict"
+    for choice in ("Cancel", "Replace Perpendicular with Parallel"):
+        cc.app.sketch_tool("parallel")
+        click(-12.5, 10)
+        click(10, 10)
+        checks["only the blocking perpendicular is red before " + choice] = (
+            editor()["conflicts"] == [block] and cc.app.visible_widget(menu))
+        cc.app.mouse("trigger", 0, 0, button=choice, widget=menu)
+        cc.app.wait(250)
+        if choice == "Cancel":
+            checks["cancel keeps every relation"] = s._data() == before
+    after = s._data()
+    checks["replace just one relation"] = (
+        after["constraints"][:-1] == before["constraints"][:-1] and
+        after["constraints"][-1]["type"] == "parallel" and
+        set(after["constraints"][-1]["refs"]) == {str(left), str(right)})
+    checks["length still drives and both sides solve"] = (
+        s.status()["solved"] and not editor()["conflicts"] and after["dimensions"] == before["dimensions"])
+    d.undo()
+    cc.app.wait(200)
+    checks["undo restores perpendicular in one step"] = s._data() == before
+    cc.app.finish_sketch()
 except Exception:
     import traceback
     traceback.print_exc()

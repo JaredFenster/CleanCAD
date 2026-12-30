@@ -54,6 +54,9 @@ public:
     ~CurvatureCombTool() override;
     void modelChanged() override;
 
+    bool canBoxSelect() override { return m_pressed; }
+    void cancelPress() override { m_pressed = false; }
+    void selectBox(const cc::render::SelectionBox& box) override;
     bool mousePress(QMouseEvent*) override;
     bool mouseMove(QMouseEvent*) override;
     bool mouseRelease(QMouseEvent*) override;
@@ -80,6 +83,9 @@ public:
     ~MassTool() override;
     void modelChanged() override;
 
+    bool canBoxSelect() override { return m_pressed; }
+    void cancelPress() override { m_pressed = false; }
+    void selectBox(const cc::render::SelectionBox& box) override;
     bool mousePress(QMouseEvent*) override;
     bool mouseMove(QMouseEvent*) override;
     bool mouseRelease(QMouseEvent*) override;
@@ -107,6 +113,9 @@ public:
     ~MaterialTool() override;
     void modelChanged() override;
 
+    bool canBoxSelect() override { return m_pressed; }
+    void cancelPress() override { m_pressed = false; }
+    void selectBox(const cc::render::SelectionBox& box) override;
     bool mousePress(QMouseEvent*) override;
     bool mouseMove(QMouseEvent*) override;
     bool mouseRelease(QMouseEvent*) override;

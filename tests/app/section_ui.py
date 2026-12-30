@@ -207,6 +207,25 @@ def run():
     d.delete_section(sid)
     d.errors
 
+    # Cut down the bore axis. A coincident second analysis must never expose
+    # triangulation edges inside the cut face. Both eyes remain independent.
+    first = d.section("Through bore", "XZ")
+    d.errors
+    cc.app.view("front")
+    cc.app.wait(80)
+    single = view_pixels(tmp)
+    second = d.section("Same cut", "XZ")
+    d.errors
+    cc.app.wait(80)
+    check("coincident cuts draw the bore once", len(d.sections) == 2 and view_pixels(tmp) == single)
+    cc.app.hide("analysis:" + first)
+    cc.app.wait(50)
+    check("either section alone gives the same cut", view_pixels(tmp) == single)
+    d.edit_section(second, offset=4)
+    d.errors
+    cc.app.wait(80)
+    check("editing the other section still moves the cut", view_pixels(tmp) != single)
+
 
 try:
     run()
