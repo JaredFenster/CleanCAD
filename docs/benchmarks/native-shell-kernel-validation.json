@@ -1,0 +1,45 @@
+{
+  "date": "2026-12-14",
+  "kernel": "OCCT 8.0.1, CleanCAD overlay port revision 1",
+  "patch_sha256": "44f9e262e6f7ddfdbb51fd495e501a48d6d2b229510db7e6f841a47926dcc1ea",
+  "windows": {
+    "toolkit_build": "All 34 TKOffset implementation files rebuilt with MSVC x64 against the existing OCCT 8.0.1 dependencies; isolated runtime",
+    "toolkit_sha256": "8ddfb5a075a292d57f04758182c3167b42a86aa802001a8734158ccbc2e4dca3",
+    "cpp_cases": 153,
+    "cpp_failures": 0,
+    "focused_cases": 3,
+    "focused_assertions": 2496,
+    "python_features2_cases": 17,
+    "solid_ui_checks": 39,
+    "reports": [
+      "build/validation/native-shell-cpp/report.json",
+      "build/validation/native-shell-ui-api/report.json"
+    ]
+  },
+  "negative_control": {
+    "toolkit": "Original OCCT 8.0.1 TKOffset.dll",
+    "result": "Generated periodic-rim fixture fails native BRepCheck_Analyzer validity; application fallback cannot mask this check"
+  },
+  "private_model": {
+    "removed_faces": 5,
+    "thickness_mm": 1.5,
+    "native_faces": 109,
+    "native_edges": 280,
+    "solids": 1,
+    "live_errors": 0,
+    "rim_wall_samples": 408,
+    "rim_wall_failures": 0,
+    "max_wall_support_error_mm": 4.58424e-14,
+    "max_edge_tolerance_mm": 0.00092701,
+    "save_reopen": true,
+    "downstream_chamfer": true,
+    "undo_redo": true,
+    "live_reservations_after_handoff": 0
+  },
+  "scope": {
+    "linux": "Not run for this change; release workflow builds both platforms with the overlay",
+    "full_vcpkg_overlay_rebuild": "Patch application checked against the pinned source archive; local validation rebuilt TKOffset separately, not the complete vcpkg port",
+    "fallback": "Existing fallback retained for unrelated native limitations, including tangent caps and smaller fillet collapse; the private five-opening case succeeds through MakeThickSolidByJoin directly",
+    "manifest_resolution": "vcpkg install --dry-run selects opencascade:x64-windows@8.0.1#1 from packaging/ports/opencascade"
+  }
+}

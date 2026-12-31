@@ -593,7 +593,7 @@ private:
         std::optional<cc::sketch::Orientation> orientation;   // unset follows the cursor
         std::optional<cc::sketch::DimensionType> radial;
         enum class Edge { Center, Outer, Inner };
-        Edge edge = Edge::Center;
+        std::optional<Edge> edge;   // unset defaults to Inner for concentric rounds, Center otherwise
         bool midpoint = false;
     } m_dimOptions;   // one placement, cleared on commit or cancel
     std::vector<std::pair<size_t, std::string>> m_labelOf;   // overlay text index -> dimension id

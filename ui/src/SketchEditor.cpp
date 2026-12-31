@@ -3374,7 +3374,10 @@ void SketchEditor::rebuildOverlay()
                         q = {a.first + t * lx, a.second + t * ly};
                         const double dx = q.first - c.first, dy = q.second - c.second, dl = std::hypot(dx, dy);
                         const double r = d.side == sk::Dimension::OutsideSpan ? -rad(other) : rad(other);
-                        p = dl > 1e-12 ? std::pair<double, double>{c.first + dx / dl * r, c.second + dy / dl * r} : c;
+                        // A line through the centre still has two well-defined tangent witnesses.
+                        const double f = d.flip < 0 ? -1.0 : 1.0;
+                        p = dl > 1e-12 ? std::pair<double, double>{c.first + dx / dl * r, c.second + dy / dl * r}
+                                       : std::pair<double, double>{c.first + ly / ll * f * r, c.second - lx / ll * f * r};
                         lineAt[1] = ln;
                     } else {
                         const auto c0 = centre(d.refs[0]), c1 = centre(d.refs[1]);
@@ -7972,19 +7975,17 @@ bool SketchEditor::buildDimension(double u, double v, Json& dim, sk::Dimension& 
             const sk::Point *c0 = s->point(ca->center), *c1 = s->point(cb->center);
             concentric = concentric || (c0 && c1 && std::hypot(c0->x - c1->x, c0->y - c1->y) < 1e-7);
         }
-        if (concentric) {
-            ra = a.id;
-            rb = b.id;
-            dim.erase("orient");
-            probe.orient = sk::Orientation::Aligned;
-            dim["edge"] = "tangent";
-            probe.edge = 2;
-        } else if (dim["type"] == "distance" && (round(ca) || round(cb))) {
+        if (dim["type"] == "distance" && (round(ca) || round(cb))) {
+            if (concentric) {
+                dim.erase("orient");
+                probe.orient = sk::Orientation::Aligned;
+            }
             if (round(ca))
                 ra = a.id;
             if (round(cb))
                 rb = b.id;
-            const bool tangent = m_dimOptions.edge != DimensionOptions::Edge::Center;
+            using Edge = DimensionOptions::Edge;
+            const bool tangent = m_dimOptions.edge.value_or(concentric ? Edge::Inner : Edge::Center) != Edge::Center;
             dim["edge"] = tangent ? "tangent" : "center";
             probe.edge = tangent ? 2 : 1;
         }
@@ -8854,9 +8855,7 @@ void SketchEditor::dimensionMenu(const QMouseEvent& event, const std::string& id
             };
         };
         const bool outer = dim->side == sk::Dimension::OutsideSpan;
-        // Coincident centres have only the radial gap and the outside span.
-        if (oriented || r.size() != 2 || isLine(r[0]) || isLine(r[1]) || s->point(r[0]) || s->point(r[1]))
-            radio(g, tr("&Center"), dim->edge == 1, edge(Edge::Center));
+        radio(g, tr("&Center"), dim->edge == 1, edge(Edge::Center));
         radio(g, tr("Tangent &Outer"), dim->edge == 2 && outer, edge(Edge::Outer));
         radio(g, tr("Tangent &Inner"), dim->edge == 2 && !outer, edge(Edge::Inner));
     }

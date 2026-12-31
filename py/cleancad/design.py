@@ -1326,8 +1326,10 @@ class Sketch:
     def distance(self, a, b=None, value=None, orient="aligned", driven=False, midpoint=False, edge=None):
         """Distance between two points, a point and a line, or two parallel lines; a line alone
         is its length. orient: aligned | horizontal | vertical. midpoint=True: to a line's
-        midpoint (then oriented like two points), not across it. edge="center" | "tangent": from
-        a circle's / arc's centre or its edge (the near tangent; never negative)."""
+        midpoint (then oriented like two points), not across it. edge="center" | "tangent_close"
+        | "tangent_far": from a circle's / arc's centre, near tangent, or opposite tangent.
+        "tangent" remains an alias for "tangent_close". Arcs use their supporting circles;
+        far adds the radius (both radii for two circles) to the centre distance."""
         if value is None and not driven:
             raise ValueError("give a value (or driven=True)")
         refs = [a] if b is None else [a, b]

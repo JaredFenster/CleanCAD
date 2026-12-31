@@ -1415,7 +1415,8 @@ void System::addDimension(Dimension& d, int owner)
                     J dist = cross(unit(P(L, l.b) - P(L, l.a)), P(L, e.p) - P(L, l.a)) * J(f);
                     if (tangent && e.round) {
                         const J radius = R(L, e.c);
-                        dist = outer ? dist + radius : (dist - radius) * J(sideSign);
+                        // Crossing the reference cannot reduce an outside span below the radius.
+                        dist = outer ? abs(dist) + radius : (dist - radius) * J(sideSign);
                     }
                     return dist - J(v);
                 });
@@ -1445,7 +1446,7 @@ void System::addDimension(Dimension& d, int owner)
                 if (tangent && e1.round)
                     r1 = R(L, e1.c);
                 if (side == Dimension::OutsideSpan)
-                    return dist + r0 + r1;
+                    return abs(dist) + r0 + r1;
                 if (side == -2) {
                     const J big = r0.v > r1.v ? r0 : r1, small = r0.v > r1.v ? r1 : r0;
                     return big - dist - small;

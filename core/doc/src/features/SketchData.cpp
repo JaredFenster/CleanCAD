@@ -486,10 +486,13 @@ sk::Sketch parseSketch(const Json& data, const FieldEval& eval, bool structureOn
         dim.midpoint = dim.type == sk::DimensionType::Distance && d.value("midpoint", false);
         if (dim.type == sk::DimensionType::Distance && d.contains("edge")) {
             const std::string e = d.value("edge", "");
-            if (e != "center" && e != "tangent")
-                throw FeatureError(id + ": 'edge' is center or tangent");
-            dim.edge = e == "tangent" ? 2 : 1;
-            dim.side = d.value("side", 0);
+            if (e != "center" && e != "tangent" && e != "tangent_close" && e != "tangent_far")
+                throw FeatureError(id + ": 'edge' is center, tangent_close (or tangent), or tangent_far");
+            // Explicit API modes and saved sketch menu choices share the same solver representation.
+            dim.edge = e == "center" ? 1 : 2;
+            dim.side = e == "tangent_far" ? sk::Dimension::OutsideSpan : d.value("side", 0);
+            if (e == "center" || (e == "tangent_close" && dim.side == sk::Dimension::OutsideSpan))
+                dim.side = 0;
         }
         dim.hidden = d.value("hidden", false);
         if (dim.type == sk::DimensionType::Angle && d.contains("vertex") && d["vertex"].is_string() &&

@@ -1,0 +1,197 @@
+--- a/src/ModelingAlgorithms/TKOffset/BRepOffset/BRepOffset_Tool.cxx
++++ b/src/ModelingAlgorithms/TKOffset/BRepOffset/BRepOffset_Tool.cxx
+@@ -4250,6 +4250,32 @@
+           //-------------------
+           // edge is not ferme.
+           //-------------------
++          // The two intersection vertices may straddle the periodic seam.
++          // Sorting their principal parameters would select the complementary
++          // (long) arc. Unwrap them around the original edge's interior point.
++          double aFirst, aLast;
++          const occ::handle<Geom_Curve> aCurve = BRep_Tool::Curve(NE, aFirst, aLast);
++          if (!aCurve.IsNull() && aCurve->IsPeriodic())
++          {
++            double anOldFirst, anOldLast;
++            const occ::handle<Geom_Curve> anOldCurve =
++              BRep_Tool::Curve(E, anOldFirst, anOldLast);
++            if (!anOldCurve.IsNull())
++            {
++              GeomAPI_ProjectPointOnCurve aProjection(
++                anOldCurve->Value((anOldFirst + anOldLast) * 0.5), aCurve);
++              if (aProjection.NbPoints() > 0)
++              {
++                const double aPeriod = aCurve->Period();
++                const double aMiddle = aProjection.LowerDistanceParameter();
++                U1 = ElCLib::InPeriod(U1, aMiddle - aPeriod * 0.5, aMiddle + aPeriod * 0.5);
++                U2 = ElCLib::InPeriod(U2, aMiddle - aPeriod * 0.5, aMiddle + aPeriod * 0.5);
++                Or = U1 < U2 ? TopAbs_FORWARD : TopAbs_REVERSED;
++                B.UpdateVertex(NV1, U1, NE, BRep_Tool::Tolerance(NV1));
++                B.UpdateVertex(NV2, U2, NE, BRep_Tool::Tolerance(NV2));
++              }
++            }
++          }
+           if (Or == TopAbs_FORWARD)
+           {
+             if (U1 > U2)
+--- a/src/ModelingAlgorithms/TKOffset/BRepOffset/BRepOffset_MakeOffset.cxx
++++ b/src/ModelingAlgorithms/TKOffset/BRepOffset/BRepOffset_MakeOffset.cxx
+@@ -91,6 +91,7 @@
+ #include <NCollection_IndexedMap.hxx>
+ #include <BRepBuilderAPI_Sewing.hxx>
+ #include <Geom_Line.hxx>
++#include <GeomProjLib.hxx>
+ #include <NCollection_DynamicArray.hxx>
+ #include <NCollection_IncAllocator.hxx>
+ //
+@@ -4193,6 +4194,138 @@
+ 
+ //=================================================================================================
+ 
++// ExtentFace may continue an intersection past the old trim. Changing an
++// edge's range does not extend its bounded 3D curve or its other pcurves.
++// Complete those representations before measuring tolerances. Keep the edge
++// identity: the reconstructed faces already share it through the history maps.
++static void CompleteExtendedCurve(const TopoDS_Edge& theEdge)
++{
++  const double aParamTol = Precision::PConfusion();
++  double aFirst, aLast;
++  TopLoc_Location aCurveLoc;
++  occ::handle<Geom_Curve> aCurve = BRep_Tool::Curve(theEdge, aCurveLoc, aFirst, aLast);
++  if (aCurve.IsNull())
++  {
++    return;
++  }
++  BRep_Builder aBuilder;
++  bool isChanged = false;
++  if (!aCurve->IsPeriodic()
++      && (aFirst < aCurve->FirstParameter() - aParamTol
++          || aLast > aCurve->LastParameter() + aParamTol))
++  {
++    // BuildCurve3d normally prefers a planar pcurve. That pcurve can itself
++    // retain the old bounded interval. Use a representation covering the new
++    // interval, e.g. the unbounded isoparametric curve on the offset surface.
++    for (int anIndex = 1;; ++anIndex)
++    {
++      occ::handle<Geom2d_Curve> aPCurve;
++      occ::handle<Geom_Surface> aSurface;
++      TopLoc_Location aSurfaceLoc;
++      double aPCFirst, aPCLast;
++      BRep_Tool::CurveOnSurface(theEdge, aPCurve, aSurface, aSurfaceLoc,
++                               aPCFirst, aPCLast, anIndex);
++      if (aPCurve.IsNull())
++      {
++        break;
++      }
++      if (!aPCurve->IsPeriodic()
++          && (aFirst < aPCurve->FirstParameter() - aParamTol
++              || aLast > aPCurve->LastParameter() + aParamTol))
++      {
++        continue;
++      }
++      TopoDS_Edge aTemporary;
++      aBuilder.MakeEdge(aTemporary);
++      aBuilder.UpdateEdge(aTemporary, aPCurve, aSurface, aSurfaceLoc,
++                          BRep_Tool::Tolerance(theEdge));
++      aBuilder.Range(aTemporary, aFirst, aLast);
++      if (!BRepLib::BuildCurve3d(aTemporary, BRep_Tool::Tolerance(theEdge)))
++      {
++        continue;
++      }
++      TopLoc_Location aNewLoc;
++      occ::handle<Geom_Curve> aNewCurve =
++        BRep_Tool::Curve(aTemporary, aNewLoc, aPCFirst, aPCLast);
++      if (aNewCurve.IsNull()
++          || (!aNewCurve->IsPeriodic()
++              && (aFirst < aNewCurve->FirstParameter() - aParamTol
++                  || aLast > aNewCurve->LastParameter() + aParamTol)))
++      {
++        continue;
++      }
++      aBuilder.UpdateEdge(theEdge, aNewCurve, aNewLoc, BRep_Tool::Tolerance(theEdge));
++      aCurve = aNewCurve;
++      aCurveLoc = aNewLoc;
++      isChanged = true;
++      break;
++    }
++  }
++
++  for (int anIndex = 1;; ++anIndex)
++  {
++    occ::handle<Geom2d_Curve> aPCurve;
++    occ::handle<Geom_Surface> aSurface;
++    TopLoc_Location aSurfaceLoc;
++    double aPCFirst, aPCLast;
++    BRep_Tool::CurveOnSurface(theEdge, aPCurve, aSurface, aSurfaceLoc,
++                             aPCFirst, aPCLast, anIndex);
++    if (aPCurve.IsNull())
++    {
++      break;
++    }
++    if (aPCurve->IsPeriodic()
++        || (aFirst >= aPCurve->FirstParameter() - aParamTol
++            && aLast <= aPCurve->LastParameter() + aParamTol))
++    {
++      continue;
++    }
++    // Do not collapse a seam's paired pcurves into a single representation.
++    if (BRep_Tool::IsClosed(theEdge, aSurface, aSurfaceLoc))
++    {
++      continue;
++    }
++    const occ::handle<Geom_Curve> aLocalCurve = occ::down_cast<Geom_Curve>(
++      aCurve->Transformed(aSurfaceLoc.Transformation().Inverted()
++                         * aCurveLoc.Transformation()));
++    double aTolerance = BRep_Tool::Tolerance(theEdge);
++    occ::handle<Geom2d_Curve> aNewPCurve =
++      GeomProjLib::Curve2d(aLocalCurve, aFirst, aLast, aSurface, aTolerance);
++    if (aNewPCurve.IsNull())
++    {
++      continue;
++    }
++    // Projection may choose another periodic branch. Keep the original UV
++    // branch so adjacent edges still close on the same side of a seam.
++    const double aMiddle = (std::max(aPCFirst, aPCurve->FirstParameter())
++                            + std::min(aPCLast, aPCurve->LastParameter())) * 0.5;
++    const gp_Pnt2d anOldPoint = aPCurve->Value(aMiddle);
++    const gp_Pnt2d aNewPoint = aNewPCurve->Value(aMiddle);
++    double aDU = 0., aDV = 0.;
++    if (aSurface->IsUPeriodic())
++    {
++      aDU = std::round((anOldPoint.X() - aNewPoint.X()) / aSurface->UPeriod())
++            * aSurface->UPeriod();
++    }
++    if (aSurface->IsVPeriodic())
++    {
++      aDV = std::round((anOldPoint.Y() - aNewPoint.Y()) / aSurface->VPeriod())
++            * aSurface->VPeriod();
++    }
++    aNewPCurve->Translate(gp_Vec2d(aDU, aDV));
++    aBuilder.UpdateEdge(theEdge, aNewPCurve, aSurface, aSurfaceLoc, aTolerance);
++    isChanged = true;
++  }
++  if (isChanged)
++  {
++    aBuilder.Range(theEdge, aFirst, aLast);
++    aBuilder.SameParameter(theEdge, false);
++    aBuilder.SameRange(theEdge, false);
++    BRepLib::SameParameter(theEdge, BRep_Tool::Tolerance(theEdge));
++  }
++}
++
++
+ void UpdateTolerance(TopoDS_Shape&                                                        S,
+                      const NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher>& Faces,
+                      const TopoDS_Shape& theInitShape)
+@@ -4249,7 +4382,11 @@
+     {
+       TopoDS_Edge E         = TopoDS::Edge(Exp.Current());
+       bool        isUpdated = false;
+-      double      aCurrTol  = BRep_Tool::Tolerance(E);
++      if (!View.Contains(E))
++      {
++        CompleteExtendedCurve(E);
++      }
++      double aCurrTol = BRep_Tool::Tolerance(E);
+       if (aBAS.GetType() == GeomAbs_Plane)
+       {
+         // Edge does not seem to have pcurve on plane,
