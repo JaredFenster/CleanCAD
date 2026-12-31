@@ -140,13 +140,19 @@ struct FaceClimb {
                 bool moved = false;
                 for (int half = 0; half < 30 && !moved; ++half, su_ *= 0.5, sv_ *= 0.5) {
                     const double un = u + su_, vn = v + sv_;
-                    if (!in(un, vn))
+                    if (un < u0 || un > u1 || vn < v0 || vn > v1)
                         continue;
                     const double fn = value(surf.Value(un, vn));
-                    if (fn > f) {
+                    // Classifying points near a spline trim can be much more expensive
+                    // than evaluating the surface. Only classify an improving step.
+                    if (fn > f && in(un, vn)) {
+                        const bool converged = half >= 4 && fn - f < 1e-10 && surf.GetType() == GeomAbs_BSplineSurface;
                         u = un;
                         v = vn;
                         f = fn;
+                        // Retain a sub-picometre improvement after repeated halving
+                        // and stop this seed instead of walking along the same trim.
+                        if (converged) break;
                         moved = true;
                     }
                 }
@@ -208,6 +214,23 @@ Box3 compute(const TopoDS_Shape& shape)
         double q[6], b[6];
         quick.Get(q[0], q[1], q[2], q[3], q[4], q[5]);
         try {
+            // The quick box includes tolerances. Tighten the search limits to
+            // the convex hull of the spline poles in model coordinates. A face
+            // inside the current box then needs no point-in-trim tests at all.
+            TopLoc_Location location;
+            const auto spline = Handle(Geom_BSplineSurface)::DownCast(BRep_Tool::Surface(f, location));
+            if (!spline.IsNull()) {
+                Bnd_Box poles;
+                for (int u = 1; u <= spline->NbUPoles(); ++u)
+                    for (int v = 1; v <= spline->NbVPoles(); ++v)
+                        poles.Add(spline->Pole(u, v).Transformed(location.Transformation()));
+                double limits[6];
+                poles.Get(limits[0], limits[1], limits[2], limits[3], limits[4], limits[5]);
+                for (int j = 0; j < 3; ++j) {
+                    q[j] = std::max(q[j], limits[j]);
+                    q[j + 3] = std::min(q[j + 3], limits[j + 3]);
+                }
+            }
             FaceClimb climb(f);
             if (!climb.finite()) {
                 box.Add(quick);

@@ -1,4 +1,6 @@
 #include "cc/kernel/Simplify.h"
+#include "cc/kernel/SurfaceReduction.h"
+#include "cc/kernel/Exchange.h"
 
 #include "cc/kernel/Faults.h"
 #include "cc/kernel/Mesh.h"
@@ -10,6 +12,11 @@
 #include <BRepClass3d_SolidClassifier.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRep_Tool.hxx>
+#include <BRep_Builder.hxx>
+#include <BRepLib.hxx>
+#include <Geom_BSplineSurface.hxx>
+#include <Geom_OffsetSurface.hxx>
+#include <Geom_RectangularTrimmedSurface.hxx>
 #include <ShapeUpgrade_UnifySameDomain.hxx>
 #include <TopoDS_Edge.hxx>
 #include <gp_Ax2.hxx>
@@ -891,6 +898,133 @@ SimplifyReport simplifyBodies(std::vector<TopoDS_Shape>& bodies, std::vector<cha
     }
     report.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return report;
+}
+
+namespace {
+
+// Evaluate both surfaces in the original basis. With positive weights, subtract
+// the new point Q from the original point and use sum(B_i v_i (q_i - Q)) = 0.
+// The result is a convex combination (original weights w_i) of
+// (p_i - q_i) + (1 - v_i/w_i)(q_i - Q). Bound the second distance by the
+// diagonal of the new pole box. This covers the entire trimmed surface.
+double displacementBound(const Handle(Geom_BSplineSurface)& original, const Handle(Geom_BSplineSurface)& reduced)
+{
+    const auto restored = Handle(Geom_BSplineSurface)::DownCast(reduced->Copy());
+    restored->InsertUKnots(original->UKnots(), original->UMultiplicities(), 0, false);
+    restored->InsertVKnots(original->VKnots(), original->VMultiplicities(), 0, false);
+    if (restored->NbUKnots() != original->NbUKnots() || restored->NbVKnots() != original->NbVKnots())
+        return 1;
+    for (int i = 1; i <= original->NbUKnots(); ++i)
+        if (restored->UKnot(i) != original->UKnot(i) || restored->UMultiplicity(i) != original->UMultiplicity(i))
+            return 1;
+    for (int i = 1; i <= original->NbVKnots(); ++i)
+        if (restored->VKnot(i) != original->VKnot(i) || restored->VMultiplicity(i) != original->VMultiplicity(i))
+            return 1;
+    Bnd_Box box;
+    for (int i = 1; i <= restored->NbUPoles(); ++i)
+        for (int j = 1; j <= restored->NbVPoles(); ++j)
+            box.Add(restored->Pole(i, j));
+    const double diameter = std::sqrt(box.SquareExtent());
+    double bound = 0;
+    for (int i = 1; i <= original->NbUPoles(); ++i)
+        for (int j = 1; j <= original->NbVPoles(); ++j) {
+            const double w = original->Weight(i, j), v = restored->Weight(i, j);
+            if (!(w > 0) || !(v > 0)) return 1;
+            const double d = original->Pole(i, j).Distance(restored->Pole(i, j)) + std::abs(1 - v / w) * diameter;
+            if (!std::isfinite(d)) return 1;
+            bound = std::max(bound, d);
+        }
+    return bound;
+}
+
+} // namespace
+
+static SurfaceReduction reduceSurfacePolesAt(const std::string& blob, double limit, bool& retry)
+{
+    // Decode privately. Updating these surfaces in place retains the original UV
+    // coordinates, trim curves, edge geometry, face order, names and appearances.
+    const auto shape = shapeFromBlob(blob);
+    if (isMeshShape(shape)) return {};
+    SurfaceReduction out;
+    TopTools_IndexedMapOfShape faces, edges;
+    TopExp::MapShapes(shape, TopAbs_FACE, faces);
+    TopExp::MapShapes(shape, TopAbs_EDGE, edges);
+    std::vector<double> allowances(edges.Extent() + 1);
+    std::map<const Geom_Surface*, double> bounds;
+    for (int i = 1; i <= faces.Extent(); ++i) {
+        const auto& face = TopoDS::Face(faces(i));
+        TopLoc_Location location;
+        const auto& surface = BRep_Tool::Surface(face, location);
+        if (surface.IsNull()) continue;
+        // A wrapper could reference a surface changed elsewhere in this body.
+        if (surface->IsKind(STANDARD_TYPE(Geom_OffsetSurface)) ||
+            surface->IsKind(STANDARD_TYPE(Geom_RectangularTrimmedSurface))) return {};
+        const auto b = Handle(Geom_BSplineSurface)::DownCast(surface);
+        if (b.IsNull() || b->IsUPeriodic() || b->IsVPeriodic()) continue;
+        auto [it, first] = bounds.try_emplace(b.get(), 0.);
+        if (first) {
+            if (std::min(b->NbUPoles(), b->NbVPoles()) < 4 || b->NbUPoles() > 100000 / b->NbVPoles()) continue;
+            const int before = b->NbUPoles() * b->NbVPoles();
+            if (before < 100) continue;
+            const auto original = Handle(Geom_BSplineSurface)::DownCast(b->Copy());
+            // Remove the most redundant knots first. The kernel tolerance is
+            // local to one removal. Check the cumulative bound independently.
+            for (double tol : {1e-7, 1e-5, 0.0003, 0.001, 0.003}) {
+                if (tol > limit) break;
+                for (int j = b->NbUKnots() - 1; j >= 2; --j)
+                    for (int m = b->UMultiplicity(j) - 1; m >= 0; --m)
+                        if (!b->RemoveUKnot(j, m, tol)) break;
+                for (int j = b->NbVKnots() - 1; j >= 2; --j)
+                    for (int m = b->VMultiplicity(j) - 1; m >= 0; --m)
+                        if (!b->RemoveVKnot(j, m, tol)) break;
+            }
+            const int after = b->NbUPoles() * b->NbVPoles();
+            if (after == before) continue;
+            it->second = displacementBound(original, b);
+            if (it->second > 0.002) {
+                retry = true;
+                return {};
+            }
+            out.maxDeviation = std::max(out.maxDeviation, it->second);
+            ++out.surfaces;
+            out.before += before;
+            out.after += after;
+        }
+        if (it->second > 0)
+            for (TopExp_Explorer ex(face, TopAbs_EDGE); ex.More(); ex.Next()) {
+                auto& allowance = allowances[edges.FindIndex(ex.Current())];
+                allowance = std::max(allowance, it->second);
+            }
+    }
+    if (!out.surfaces) return {};
+    // The 3D edges are unchanged. Allow for the bounded movement of their
+    // pcurves on either side of the seam, once per edge, then propagate to vertices.
+    BRep_Builder builder;
+    for (int i = 1; i <= edges.Extent(); ++i)
+        if (allowances[i] > 0) {
+            const auto& edge = TopoDS::Edge(edges(i));
+            builder.UpdateEdge(edge, BRep_Tool::Tolerance(edge) + allowances[i] + 1e-10);
+        }
+    BRepLib::UpdateTolerances(shape);
+    BRepTools::Clean(shape);
+    if (!BRepCheck_Analyzer(shape).IsValid()) {
+        retry = true;
+        return {};
+    }
+    out.blob = shapeToBlob(shape);
+    return out;
+}
+
+SurfaceReduction reduceSurfacePoles(const std::string& blob)
+{
+    // Each attempt restarts from the untouched bytes. A rejected fit cannot
+    // accumulate displacement or leave some faces of the body edited.
+    for (double limit : {0.003, 0.001, 0.0003}) {
+        bool retry = false;
+        auto result = reduceSurfacePolesAt(blob, limit, retry);
+        if (!retry) return result;
+    }
+    return {};
 }
 
 } // namespace cc::kernel

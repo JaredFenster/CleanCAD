@@ -1,5 +1,6 @@
 #include "cc/doc/Document.h"
 #include "cc/doc/Appearance.h"
+#include "cc/doc/Dependencies.h"
 #include "cc/doc/StateFile.h"
 #include "cc/doc/Project.h"
 #include "cc/doc/Sheet.h"
@@ -23,6 +24,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <ctime>
 #include <cstdlib>
 #include <fstream>
 #include <optional>
@@ -3093,7 +3095,13 @@ void Document::writeDesignText(const fs::path& path, const std::string& json, co
         mz_zip_archive zip{};
         if (!mz_zip_writer_init_file(&zip, tmp.string().c_str(), 0))
             throw OpError("can't write " + tmp.string());
-        const bool ok = mz_zip_writer_add_mem(&zip, "design.json", json.data(), json.size(), level(json, true)) &&
+        // A definition-only archive is source in a Git project. Use a fixed local DOS date so saving
+        // the same definition on a different day (or in another time zone) produces the same bytes.
+        std::tm date{};
+        date.tm_year = 100; date.tm_mday = 1; date.tm_isdst = -1;
+        auto stamp = std::mktime(&date);
+        const bool ok = mz_zip_writer_add_mem_ex_v2(&zip, "design.json", json.data(), json.size(), nullptr, 0, level(json, true),
+                                                     0, 0, built || state ? nullptr : &stamp, nullptr, 0, nullptr, 0) &&
                         (!built || mz_zip_writer_add_mem(&zip, "built.json", built->data(), built->size(), level(*built, true))) &&
                         (!state || (mz_zip_writer_add_mem(&zip, "state.json", state->first.data(), state->first.size(),
                                                           level(state->first, true)) &&
@@ -3126,6 +3134,17 @@ void Document::writeDesignText(const fs::path& path, const std::string& json, co
         throw OpError("can't replace " + path.string() + ": " + ec.message());
 }
 
+namespace {
+std::string saveText(const Document& doc, const fs::path& path, bool& gitProject)
+{
+    auto json = doc.definition()->toJson();
+    const auto root = gitProjectRoot(path);
+    gitProject = !root.empty();
+    if (gitProject) projectLinks(json, doc.path(), path, root);
+    return json.dump(1);
+}
+}
+
 void Document::save(const fs::path& path)
 {
     requireWritable();
@@ -3153,7 +3172,8 @@ void Document::save(const fs::path& path)
     // than leaving every later open/insert/update to build this part from scratch. Also flushes a script's batch.
     const RegenResultPtr saving = result(true);
     waitForPendingWrite(path);   // (being written in the background: that first, then this over it)
-    const std::string text = m_def->toJson().dump(1);
+    bool gitProject;
+    const std::string text = saveText(*this, path, gitProject);
     // What it built goes in beside it when the latest rebuild is of this very definition (the whole timeline, nothing
     // since): inserting or deriving this file elsewhere, or updating a reference to it, then reads it instead of building
     // the design again (minutes for a big part: cc/doc/Project.h readBuilt).
@@ -3168,7 +3188,7 @@ void Document::save(const fs::path& path)
             fs::file_size(path, ec) == m_base->size && !ec)
             base = m_base;
     }
-    if (const RegenResultPtr r = saving; r && r->definition == m_def && r->finalState) {
+    if (const RegenResultPtr r = saving; !gitProject && r && r->definition == m_def && r->finalState) {
         Regenerator::pumped([&] {
             try {
                 const auto b0 = std::chrono::steady_clock::now();
@@ -3199,6 +3219,8 @@ void Document::save(const fs::path& path)
     }
     const auto w0 = std::chrono::steady_clock::now();
     writeDesignText(path, text, built ? &*built : nullptr, state ? &*state : nullptr);
+    m_gitDefinition = m_def;
+    m_gitVersion = gitProject ? designVersion(text) : std::string();
     noteFileVersion(path, text);   // (what inserts it asks its version next: known, not read back)
     noteFileLinks(path, *m_def);   // (and what it refers to: the window asks every second)
     if (std::getenv("CLEANCAD_TIMING"))
@@ -3238,7 +3260,8 @@ Document::BackgroundSave Document::saveInBackground(const fs::path& path, const 
     }
     waitForPendingWrite(path);   // (one write to a file at a time: the last one written is the last asked for)
     const auto t0 = std::chrono::steady_clock::now();
-    auto text = std::make_shared<const std::string>(m_def->toJson().dump(1));
+    bool gitProject;
+    auto text = std::make_shared<const std::string>(saveText(*this, path, gitProject));
     // What the file holds for its bodies: the previous result (opened from it, or last saved to it) and its blobs (given, as the
     // level above holds them, else read back), so a body that didn't change keeps its blob.
     RegenResultPtr then;
@@ -3282,14 +3305,18 @@ Document::BackgroundSave Document::saveInBackground(const fs::path& path, const 
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     // The file written after (its state, the zip): what reads it meanwhile gets this version and definition, or waits.
     beginPendingWrite(path, out.version, m_def);
-    std::thread([r, text, built, path, def = m_def] {
+    std::thread([r, text, built, path, gitProject, def = m_def] {
         const auto w0 = std::chrono::steady_clock::now();
         try {
-            const std::string builtText = built->dump();
-            std::optional<std::pair<std::string, std::string>> state;
-            if (auto s = writeState(*r))
-                state = std::make_pair(std::move(s->json), std::move(s->shapes));
-            writeDesignText(path, *text, &builtText, state ? &*state : nullptr);   // (a temporary renamed over it)
+            if (gitProject) {
+                writeDesignText(path, *text);   // the parent still receives the built bodies in memory
+            } else {
+                const std::string builtText = built->dump();
+                std::optional<std::pair<std::string, std::string>> state;
+                if (auto s = writeState(*r))
+                    state = std::make_pair(std::move(s->json), std::move(s->shapes));
+                writeDesignText(path, *text, &builtText, state ? &*state : nullptr);
+            }
             noteFileVersion(path, *text);
             noteFileLinks(path, *def);
         } catch (const std::exception& e) {
@@ -3309,6 +3336,15 @@ Document::BackgroundSave Document::saveInBackground(const fs::path& path, const 
     return out;
 }
 
+std::pair<std::string, RegenResultPtr> Document::savedGitGeometry()
+{
+    if (m_gitVersion.empty() || modified() || m_gitDefinition.lock() != m_def) return {};
+    const auto built = result(false);
+    if (!built || built->definition != m_def || !built->finalState || built->geometryDeferred ||
+        built->generation != generation()) return {};
+    return {m_gitVersion, built};
+}
+
 std::shared_ptr<const Definition> Document::readDefinition(const fs::path& path)
 {
     waitForPendingWrite(path);   // (being written in the background: what it will be)
@@ -3323,7 +3359,9 @@ std::shared_ptr<const Definition> Document::readDefinition(const fs::path& path)
     std::string text(static_cast<const char*>(data), size);
     mz_free(data);
     try {
-        return std::make_shared<const Definition>(Definition::fromJson(Json::parse(text)));
+        auto json = Json::parse(text);
+        openProjectLinks(json, path);
+        return std::make_shared<const Definition>(Definition::fromJson(json));
     } catch (const std::exception& e) {
         throw OpError("can't read " + path.string() + ": " + e.what());
     }
@@ -3493,11 +3531,17 @@ std::unique_ptr<Document> Document::open(const fs::path& path, bool tessellate)
     if (tessellate)
         doc->setTessellate(true);   // (else as every design no window shows: meshed on demand)
     try {
-        doc->setDefinition(std::make_shared<const Definition>(Definition::fromJson(Json::parse(text))));
+        auto json = Json::parse(text);
+        openProjectLinks(json, path);
+        doc->setDefinition(std::make_shared<const Definition>(Definition::fromJson(json)));
     } catch (const std::exception& e) {
         throw OpError("can't read " + path.string() + ": " + e.what());
     }
     doc->m_path = path;   // (no other thread has it yet)
+    if (!gitProjectRoot(path, false).empty()) {
+        doc->m_gitDefinition = doc->m_def;
+        doc->m_gitVersion = designVersion(text);
+    }
     {
         std::error_code ec;
         const auto time = fs::last_write_time(path, ec);

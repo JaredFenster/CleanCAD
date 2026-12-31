@@ -50,6 +50,19 @@ try:
         cc.app.wait(30)
         if (folder / "portable/manifest.json").is_file(): break
     check("File command writes complete portable copy", (folder / "portable/manifest.json").is_file())
+    project = folder / "git copy"
+    cc.app.next_file(str(project))
+    cc.app.command("save_git_project")
+    manifest = project / "cleancad.project.json"
+    for _ in range(400):
+        cc.app.wait(30)
+        if manifest.is_file(): break
+    check("Git copy has a native entry", manifest.is_file() and
+          (project / json.loads(manifest.read_bytes())["entries"][0]).is_file())
+    check("Git copy has parts and Git defaults", (project / "parts/Plate.ccd").is_file() and
+          (project / ".gitignore").is_file() and (project / ".gitattributes").is_file())
+    check("Git copy leaves the active file and Git state alone", Path(cc.app.design().path) == Path(f["paths"]["Mid"])
+          and not (project / ".git").exists())
 except Exception:
     failed.append(traceback.format_exc())
 print("RESULT", json.dumps({"ok": not failed, "checks": len(checks), "failed": failed}), flush=True)

@@ -7,6 +7,14 @@ the initial public release; it does not claim every platform or workflow is cove
 
 ## Reproduce
 
+The [1.1.1 release](releases/1.1.1.md) adds generated Git projects, local push and pull tests,
+imported spline optimization and a cursor check for split workspaces. The Git tests use
+temporary local repositories. Run the same checks as the desktop workflow with Git on PATH.
+
+```sh
+python scripts/test.py --build-dir build/release --tests test_git_project test_git_panel git_panel_ui test_solid_loft_knots optimize_surfaces_ui workspace_sketch_cursor_ui reference_repair_ui
+```
+
 The [1.1.0 release](releases/1.1.0.md) adds checks for sketch selection, snapping, the clipboard,
 dragging, dimensions, extrusion profiles, hole depths and fillet groups. The desktop workflow runs
 these checks on Windows and Linux before publishing the two downloads. Run the same group locally

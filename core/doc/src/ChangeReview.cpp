@@ -53,7 +53,7 @@ void Document::restoreCheckpoint(uint64_t id)
     for (const auto& c : checkpoints()) if (c.at("id") == id) label = c.at("label");
     apply("checkpoint.restore", {{"definition", checkpointDefinition(id)->toJson()}, {"label", label}});
 }
-Json compareModels(const RegenResult& before, const RegenResult& after)
+Json compareDefinitions(const Definition& before, const Definition& after)
 {
     Json out = {{"features", Json::array()}, {"parameters", Json::array()}, {"objects", Json::array()}};
     auto compare = [&](const char* key, const Json& a, const Json& b) {
@@ -72,8 +72,8 @@ Json compareModels(const RegenResult& before, const RegenResult& after)
     // Inserted/imported features can contain enormous geometry blobs. Review returns field names, never duplicates
     // those blobs into the report or sends them to a text widget on the window thread.
     std::map<std::string, FeaturePtr> previous, current;
-    for (const auto& f : before.definition->features) previous[f->id] = f;
-    for (const auto& f : after.definition->features) current[f->id] = f;
+    for (const auto& f : before.features) previous[f->id] = f;
+    for (const auto& f : after.features) current[f->id] = f;
     std::set<std::string> ids;
     for (const auto& [id, f] : previous) ids.insert(id);
     for (const auto& [id, f] : current) ids.insert(id);
@@ -96,7 +96,12 @@ Json compareModels(const RegenResult& before, const RegenResult& after)
         out["features"].push_back({{"id", id}, {"before", av}, {"after", bv}, {"fields", fields},
             {"change", !a ? "added" : !b ? "removed" : "changed"}});
     }
-    compare("parameters", params(*before.definition), params(*after.definition));
+    compare("parameters", params(before), params(after));
+    return out;
+}
+Json compareModels(const RegenResult& before, const RegenResult& after)
+{
+    Json out = compareDefinitions(*before.definition, *after.definition);
     std::map<std::string, InterferenceItem> old, now;
     for (auto& i : interferenceItems(before, nullptr)) old.emplace(i.object, std::move(i));
     for (auto& i : interferenceItems(after, nullptr)) now.emplace(i.object, std::move(i));

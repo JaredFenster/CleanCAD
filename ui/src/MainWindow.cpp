@@ -15,6 +15,7 @@
 #include "cc/ui/AppUpdate.h"
 #include "cc/ui/RecoveryManager.h"
 #include "cc/ui/ChangeReviewPanel.h"
+#include "cc/ui/GitPanel.h"
 #include "cc/ui/RepairGuidePanel.h"
 #include "cc/ui/DesignChecksPanel.h"
 #include "cc/ui/AssemblyOverviewPanel.h"
@@ -29,6 +30,7 @@
 #include "cc/doc/Measure.h"
 #include "cc/doc/Exchange.h"
 #include "cc/kernel/Exchange.h"
+#include "cc/kernel/SurfaceReduction.h"
 
 #include <QFile>
 #include <QDesktopServices>
@@ -1090,23 +1092,38 @@ QWidget* MainWindow::buildAppBar()
     file->addAction(commandId("repair_guide", tr("Repair Guide..."), "repair", [this] {
         showRepairGuide(this, [this](const std::string& id) { editFeature(id); });
     }));
-    file->addAction(commandId("save_portable_copy", tr("Save Portable Copy"), "save", [this] {
+    const auto saveCopy = [this](bool gitProject) {
         if (!m_doc) return;
-        const QString folder = askFile(true, tr("New folder for portable copy"), {}, QString::fromStdString(m_doc->definition()->name) + " portable");
+        const QString folder = askFile(true, gitProject ? tr("New folder for Git project") : tr("New folder for portable copy"), {},
+                                       QString::fromStdString(m_doc->definition()->name) + (gitProject ? " project" : " portable"));
         if (folder.isEmpty()) return;
         const auto definition = cc::doc::portableSnapshot(*m_doc); const auto path = m_doc->path();
         QPointer<MainWindow> self(this);
         showStatus(tr("Copying design and dependencies…"), 0);
-        QThreadPool::globalInstance()->start([self, definition, path, folder] {
+        QThreadPool::globalInstance()->start([self, definition, path, folder, gitProject] {
             QString message;
             try {
-                const auto result = cc::doc::portableCopy(*definition, path, folder.toStdString());
-                message = tr("Portable copy saved: %1 (%2 files)").arg(QString::fromStdString(result["entry"].get<std::string>()))
-                    .arg(result["files"].get<int>());
+                const auto result = cc::doc::portableCopy(*definition, path, folder.toStdString(), gitProject);
+                message = (gitProject ? tr("Git project copy saved. Open %1 to work in the copy (%2 designs).")
+                                      : tr("Portable copy saved: %1 (%2 files)"))
+                              .arg(QString::fromStdString(result["entry"].get<std::string>())).arg(result["files"].get<int>());
             } catch (const std::exception& e) { message = QString::fromUtf8(e.what()); }
             QMetaObject::invokeMethod(qApp, [self, message] { if (self) self->showStatus(message, 12000); }, Qt::QueuedConnection);
         });
-    }, {}, tr("Copy this design and all linked designs into a new portable folder")));
+    };
+    file->addAction(commandId("save_portable_copy", tr("Save Portable Copy"), "save", [saveCopy] { saveCopy(false); }, {},
+                              tr("Copy this design and all linked designs into a new portable folder")));
+    file->addAction(commandId("save_git_project", tr("Save Git Project Copy..."), "save", [saveCopy] { saveCopy(true); }, {},
+                              tr("Copy this design and its saved dependencies into a new folder ready for git init")));
+    auto* gitPanel = commandId("git_project", tr("Git Project..."), "git-branch", [this, saveCopy] {
+        showGitPanel(this, {
+            [this](const QString& path) { openPath(path); },
+            [this](const QString& title, const QString& question) { return confirm(title, question); },
+            [this](const QString& title, const QString& label, QString& answer) { return askText(title, label, answer); },
+            [saveCopy] { saveCopy(true); }
+        });
+    }, {}, tr("Review changes, compare revisions, commit and sync this Git project"));
+    file->addAction(gitPanel);
     file->addSeparator();
     file->addAction(commandId("import_", tr("Import..."), "insert", [this] { importFile(); }));
     file->addAction(commandId("export_", tr("Export..."), "insert", [this] {
@@ -1248,6 +1265,9 @@ QWidget* MainWindow::buildAppBar()
         plus->setPopupMode(QToolButton::MenuButtonPopup);
     }
     h->addStretch(1);
+    auto* gitButton = button("git-branch", tr("Git Project"));
+    gitButton->setObjectName("app:git");
+    gitButton->setDefaultAction(gitPanel);
     auto* screenshot = button("camera", tr("Screenshot"));
     screenshot->setObjectName("app:screenshot");
     screenshot->setDefaultAction(commandId("screenshot", tr("Screenshot..."), "camera", [this] { showScreenshot(); }));
@@ -2966,6 +2986,12 @@ void MainWindow::updateTabs()
         holder->setAttribute(Qt::WA_TranslucentBackground);
         auto* row = new QHBoxLayout(holder);
         row->setContentsMargins(2, 0, 6, 0);
+        row->setSpacing(3);
+        auto* git = new QLabel(holder);
+        git->setObjectName("gitTabBadge");
+        git->setFixedSize(16, 16);
+        git->hide();
+        row->addWidget(git);
         auto* close = new QToolButton(holder);
         close->setIcon(theme::icon("close"));
         close->setIconSize(QSize(10, 10));
@@ -2991,6 +3017,34 @@ void MainWindow::updateTabs()
         label.replace(QLatin1Char('&'), QStringLiteral("&&"));
         m_docTabs->setTabText(i, label + (d.modified() ? QStringLiteral("  \u25CF") : QString()));
         const QString path = QString::fromStdString(d.path().string());
+        // Keep the part/assembly (or agent) icon and the dirty dot independent
+        // of project membership. Never start Git while refreshing tab titles.
+        auto* holder = m_docTabs->tabButton(i, QTabBar::RightSide);
+        auto* badge = holder->findChild<QLabel*>("gitTabBadge");
+        const auto now = QDateTime::currentMSecsSinceEpoch();
+        if (badge->property("sourcePath").toString() != path || now >= badge->property("recheck").toLongLong()) {
+            QString project;
+            if (!path.isEmpty()) {
+                QDir dir = QFileInfo(path).absoluteDir();
+                do {
+                    if (QFileInfo::exists(dir.filePath("cleancad.project.json"))) {
+                        project = tr("CleanCAD Git project · %1").arg(dir.dirName());
+                        break;
+                    }
+                    if (QFileInfo::exists(dir.filePath(".git"))) {
+                        project = tr("Git repository · %1").arg(dir.dirName());
+                        break;
+                    }
+                } while (dir.cdUp());
+            }
+            badge->setProperty("sourcePath", path);
+            badge->setProperty("recheck", now + 10000);
+            badge->setToolTip(project);
+            badge->setAccessibleName(project);
+            holder->setFixedWidth(project.isEmpty() ? 26 : 45);
+            badge->setVisible(!project.isEmpty());
+        }
+        if (!badge->isHidden()) badge->setPixmap(theme::icon("git-branch").pixmap(16, 16));
         const auto held = cc::doc::agentReservation(d);
         const QString owner = held.is_null() ? QString() : QString::fromStdString(held["agent"].get<std::string>());
         const QString reservation = held.is_null() ?
@@ -2998,6 +3052,7 @@ void MainWindow::updateTabs()
             tr("\nReserved by %1 (%2). Other documents remain editable.").arg(owner,
                 held["running"].get<bool>() ? tr("working") : tr("between entries; right-click to release"));
         m_docTabs->setTabToolTip(i, (d.definition()->isAssembly() ? tr("Assembly: ") : tr("Part: ")) + (path.isEmpty() ? tr("Not saved yet") : path) +
+                                        (badge->isHidden() ? QString() : "\n" + badge->toolTip()) +
                                         (d.modified() ? tr("\nUnsaved changes") : QString()) +
                                         reservation);
         m_docTabs->setTabData(i, owner);
@@ -4785,6 +4840,7 @@ void MainWindow::onResult(cc::doc::RegenResultPtr r)
         return;
     m_shownGeneration = r->generation;
     m_last = r;
+    if (m_doc) rememberGitPreview(*m_doc);
     // Each part timed (ui_state()["on_result_ms"]; logged when it all takes more than 100 ms) and named for the stall
     // watchdog's log.
     cc::doc::StallScope stall("onResult");
@@ -7479,6 +7535,92 @@ void MainWindow::editFeature(const std::string& id)
     }
     if (f->type == "position") {
         showPosition(id);
+        return;
+    }
+    if (f->type == "base_feature") {
+        if (auto* existing = findChild<QDialog*>("optimize:dialog"); existing && existing->isVisible()) {
+            existing->raise();
+            existing->activateWindow();
+            return;
+        }
+        if (f->data.contains("surface_reduction")) {
+            showStatus(tr("This base feature has already been optimized."), 8000);
+            return;
+        }
+        const auto doc = m_doc;
+        const auto definition = doc->definition();
+        auto* dlg = new QDialog(this, Qt::Tool);
+        dlg->setAttribute(Qt::WA_DeleteOnClose);
+        dlg->setObjectName("optimize:dialog");
+        dlg->setWindowTitle(tr("Optimize surfaces · %1").arg(QString::fromStdString(f->name)));
+        auto* layout = new QVBoxLayout(dlg);
+        auto* summary = new QLabel(tr("Checking spline surfaces and validating the result…"), dlg);
+        summary->setTextFormat(Qt::PlainText);
+        summary->setObjectName("optimize:summary");
+        summary->setMinimumWidth(370);
+        summary->setWordWrap(true);
+        layout->addWidget(summary);
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dlg);
+        auto* ok = buttons->button(QDialogButtonBox::Ok);
+        ok->setObjectName("optimize:ok");
+        ok->setEnabled(false);
+        buttons->button(QDialogButtonBox::Cancel)->setObjectName("optimize:cancel");
+        layout->addWidget(buttons);
+        connect(buttons, &QDialogButtonBox::rejected, dlg, &QDialog::reject);
+        dlg->show();
+
+        // Prepare the replacement bytes once on private shapes. Rebuild and
+        // journal replay only read those bytes, just like the original import.
+        QPointer<QDialog> dialog(dlg);
+        QThreadPool::globalInstance()->start([this, dialog, summary, ok, buttons, doc, definition, f] {
+            using cc::doc::Json;
+            Json patch = Json::array();
+            int before = 0, after = 0, count = 0;
+            double bound = 0;
+            QString error;
+            try {
+                const auto& bodies = f->data.at("bodies");
+                for (size_t i = 0; i < bodies.size(); ++i) {
+                    const auto& b = bodies[i];
+                    auto result = cc::kernel::reduceSurfacePoles(b.at("shape").get_ref<const std::string&>());
+                    if (result.blob.empty()) continue;
+                    auto body = b;
+                    body["shape"] = std::move(result.blob);
+                    patch.push_back(Json::array({i, std::move(body)}));
+                    count += result.surfaces;
+                    before += result.before;
+                    after += result.after;
+                    bound = std::max(bound, result.maxDeviation);
+                }
+            } catch (...) {
+                error = tr("Could not validate the replacement geometry. The original bodies are unchanged.");
+            }
+            QMetaObject::invokeMethod(qApp, [=, changes = std::move(patch)] {
+                if (!dialog || !dialog->isVisible()) return;
+                if (!error.isEmpty() || changes.empty()) {
+                    summary->setText(error.isEmpty() ? tr("No spline surfaces could be reduced safely. The original geometry is unchanged.") : error);
+                    buttons->button(QDialogButtonBox::Cancel)->setText(tr("Close"));
+                    dialog->adjustSize();
+                    return;
+                }
+                const QString result = count == 1 ? tr("%1 control points → %2 on one spline surface.").arg(before).arg(after) :
+                    tr("%1 control points → %2 across %3 spline surfaces.").arg(before).arg(after).arg(count);
+                summary->setText(result + tr("\n\nSurfaces can move up to 0.002 mm. The 3D edges stay in place. "
+                                             "Check downstream features before saving. You can undo this edit."));
+                dialog->adjustSize();
+                ok->setEnabled(true);
+                connect(buttons, &QDialogButtonBox::accepted, dialog, [=] {
+                    if (m_doc != doc || doc->definition() != definition || m_feature || m_sketch || m_tool) {
+                        dialog->reject();
+                        showStatus(tr("The design changed. Double-click the base feature again to recheck it."), 8000);
+                        return;
+                    }
+                    Json report{{"before", before}, {"after", after}, {"surfaces", count}, {"bound_mm", bound}};
+                    dialog->accept();
+                    op("feature.edit", {{"feature", f->id}, {"data", {{"bodies_patch", changes}, {"surface_reduction", report}}}});
+                });
+            }, Qt::QueuedConnection);
+        });
         return;
     }
     const FeatureSpec* spec = featureSpecFor(f->type, f->data);

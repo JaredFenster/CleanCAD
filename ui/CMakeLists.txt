@@ -5,6 +5,7 @@ add_library(cc_ui
   src/AppUpdate.cpp
   src/RecoveryManager.cpp
   src/ChangeReviewPanel.cpp
+  src/GitPanel.cpp
   src/RepairGuidePanel.cpp
   src/DesignChecksPanel.cpp
   src/AssemblyOverviewPanel.cpp

@@ -214,6 +214,9 @@ public:
     BackgroundSave saveInBackground(const std::filesystem::path& path, const Json* previousBodies = nullptr);
     // tessellate false: its results never meshed (a design opened only to be read and saved: Document::setTessellate).
     static std::unique_ptr<Document> open(const std::filesystem::path& path, bool tessellate = false);
+    // On the document's owning thread. Never wait for a build or use a temporary rollback/unsaved result.
+    // The version is from the actual design.json read/written, not the current file's timestamp.
+    std::pair<std::string, RegenResultPtr> savedGitGeometry();
     // The built state kept in a design's file (cc/doc/StateFile.h) put in this one's cache: its next regeneration builds
     // nothing it holds. Nothing (built as before) when the file has none or it doesn't read.
     void seedFromFile(const std::filesystem::path& path);
@@ -351,6 +354,8 @@ private:
         RegenResultPtr result;   // null: opened, not built yet (worked out when saved: the kept state, nothing built)
     };
     std::optional<SavedBase> m_base;
+    std::weak_ptr<const Definition> m_gitDefinition;
+    std::string m_gitVersion;
     uint64_t m_keptKey = 0;   // the state last kept beside the journal (keepStateForRecovery)
     uint64_t m_stillKey = 0;  // the latest result's key when keepStateForRecovery(whenStill) last looked
     std::shared_ptr<std::atomic<uint64_t>> m_keptWritten = std::make_shared<std::atomic<uint64_t>>(0);   // ... and written

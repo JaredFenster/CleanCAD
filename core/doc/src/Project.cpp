@@ -1,6 +1,7 @@
 #include "cc/doc/Project.h"
 
 #include "cc/doc/Definition.h"
+#include "cc/doc/Dependencies.h"
 #include "cc/doc/Exchange.h"
 #include "cc/doc/Feature.h"
 #include "cc/doc/Regen.h"
@@ -77,11 +78,19 @@ fs::path resolveSource(const Json& data, const fs::path& docPath)
     const fs::path source = data.value("source", std::string());
     std::error_code ec;
     if (!docPath.empty() && data.contains("relative")) {
-        const fs::path near = docPath.parent_path() / data["relative"].get<std::string>();
+        const fs::path relative = data["relative"].get<std::string>();
+        // Portable and Git copies have no absolute fallback. A missing link must stay missing even if
+        // another checkout or the process working directory contains a file of the same name.
+        if (!source.empty() && source.is_relative() && source == relative) {
+            auto base = docPath.parent_path();
+            if (base.parent_path().filename() == ".versions") base = base.parent_path().parent_path();
+            return (base / relative).lexically_normal();
+        }
+        const fs::path near = docPath.parent_path() / relative;
         if (fs::exists(near, ec))
             return near;
     }
-    if (fs::exists(source, ec))
+    if (fs::exists(source, ec) || (!docPath.empty() && !gitProjectRoot(docPath, false).empty()))
         return source;
     if (!docPath.empty()) {
         const fs::path beside = docPath.parent_path() / source.filename();
@@ -1396,7 +1405,7 @@ std::optional<Json> placeAgain(Document& doc, const fs::path& source, const std:
         if (f->type == "external_design" && !f->component.empty() && f->data.value("configuration", std::string()) == configuration &&
             f->data.value("simplify", Json()) == options.value("simplify", Json()) &&
             f->data.value("mirror", Json()) == options.value("mirror", Json()) &&   // (a mirrored insert is a component apart)
-            canonicalPath(f->data.value("source", std::string())) == wanted) {
+            !f->data.value("source", std::string()).empty() && canonicalPath(resolveSource(f->data, doc.path())) == wanted) {
             Json args{{"component", f->component}};
             for (const char* k : {"name", "parent", "transform", "grounded"})
                 if (options.contains(k))
@@ -1429,12 +1438,12 @@ Json simplifyPrepared(Json prepared, const Json& spec)
 
 namespace {
 // What's inserted here already, by insertKey: its feature and component.
-std::map<std::string, std::pair<std::string, std::string>> insertedHere(const Definition& def)
+std::map<std::string, std::pair<std::string, std::string>> insertedHere(const Definition& def, const fs::path& path)
 {
     std::map<std::string, std::pair<std::string, std::string>> out;
     for (const FeaturePtr& f : def.features)
-        if (f->type == "external_design" && !f->component.empty())
-            out.emplace(insertKey(f->data.value("source", std::string()), f->data.value("configuration", std::string()),
+        if (f->type == "external_design" && !f->component.empty() && !f->data.value("source", std::string()).empty())
+            out.emplace(insertKey(resolveSource(f->data, path), f->data.value("configuration", std::string()),
                                   f->data.value("simplify", Json()), f->data.value("mirror", Json())),
                         std::make_pair(f->id, f->component));
     return out;
@@ -1453,7 +1462,7 @@ std::vector<InsertFile> insertFilesToRead(const Document& doc, const Json& items
 {
     if (!items.is_array())
         throw OpError("the items are a list");
-    const auto here = insertedHere(*doc.definition());
+    const auto here = insertedHere(*doc.definition(), doc.path());
     std::set<std::string> seen;
     std::vector<InsertFile> out;
     for (size_t i = 0; i < items.size(); ++i) {
@@ -1482,7 +1491,7 @@ Json applyInsertMany(Document& doc, const Json& items, const std::map<std::strin
     Json out = Json::array();
     if (items.empty())
         return out;
-    auto here = insertedHere(*doc.definition());
+    auto here = insertedHere(*doc.definition(), doc.path());
     const Document::RegenHold hold(doc);
     doc.beginTransaction("Insert " + std::to_string(items.size()) + " designs");
     try {
@@ -1559,7 +1568,7 @@ FeaturePtr insertOf(const Definition& def, const std::string& component)
 
 bool replaceNeedsRead(const Document& doc, const fs::path& source, const std::string& configuration, bool all)
 {
-    return all || !insertedHere(*doc.definition()).count(insertKey(source, configuration));   // (the full design)
+    return all || !insertedHere(*doc.definition(), doc.path()).count(insertKey(source, configuration));   // (the full design)
 }
 
 Json replaceOccurrence(Document& doc, const std::string& occurrence, const fs::path& source, const Json& prepared,
@@ -1586,7 +1595,7 @@ Json replaceOccurrence(Document& doc, const std::string& occurrence, const fs::p
     Json out;
     try {
         const std::string key = insertKey(source, configuration);
-        const auto here = insertedHere(*def);
+        const auto here = insertedHere(*def, doc.path());
         const bool hereAlready = here.count(key) > 0 && here.at(key).second != o.component;
         if (!all && placements == 1 && hereAlready) {
             // Its only placement moves to the design placed here already; its old component, placed nowhere now, goes.
@@ -2348,6 +2357,7 @@ std::vector<fs::path> renameInProject(const fs::path& folder, const std::string&
     if (fs::exists(projectFile(folder, newName), ec))
         throw OpError("there's already a design called " + newName);
     const std::string from = canonicalPath(file);
+    const auto gitRoot = gitProjectRoot(file);
     fs::rename(file, target, ec);
     if (ec)
         throw OpError("couldn't rename it: " + ec.message());
@@ -2358,7 +2368,7 @@ std::vector<fs::path> renameInProject(const fs::path& folder, const std::string&
     std::set<std::string> skip;
     for (const fs::path& p : leave)
         skip.insert(canonicalPath(p));
-    const fs::path root = projectRoot.empty() ? folder : projectRoot;
+    const fs::path root = !gitRoot.empty() ? gitRoot : (projectRoot.empty() ? folder : projectRoot);
     for (auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
         if (it->is_directory(ec) && it->path().filename().string().rfind('.', 0) == 0) {
             it.disable_recursion_pending();   // .versions, .thumbnails
@@ -2369,10 +2379,18 @@ std::vector<fs::path> renameInProject(const fs::path& folder, const std::string&
         try {
             Json j = Json::parse(Document::readDesignText(it->path()));
             bool any = false;
-            for (Json& f : j["features"])
-                if (f.is_object() && isReferenceType(f.value("type", std::string())))
+            for (Json& f : j["features"]) {
+                if (isReferenceType(f.value("type", std::string())))
                     any = relinkData(f["data"], it->path(), from, target) || any;
+                else if (f.value("type", std::string()) == "sketch" && f["data"].contains("from_assembly"))
+                    any = relinkData(f["data"]["from_assembly"], it->path(), from, target) || any;
+            }
+            if (j.contains("extras") && j["extras"].contains("flexible_sources"))
+                for (auto& data : j["extras"]["flexible_sources"])
+                    any = relinkData(data, it->path(), from, target) || any;
             if (any) {
+                if (const auto project = gitProjectRoot(it->path()); !project.empty())
+                    projectLinks(j, it->path(), it->path(), project);
                 Document::writeDesignText(it->path(), j.dump(1));
                 changed.push_back(it->path());
             }
@@ -2399,18 +2417,24 @@ int relinkReferences(Document& doc, const fs::path& from, const fs::path& to)
         if (relinkData(data, doc.path(), wanted, to))
             edits.push_back({f->id, Json{{"source", data["source"]}, {"relative", data.contains("relative") ? data["relative"] : Json()}}});
     }
-    if (edits.empty())
+    Json flexible = doc.definition()->extras.value("flexible_sources", Json::object());
+    int changed = 0;
+    for (auto& data : flexible)
+        if (relinkData(data, doc.path(), wanted, to)) ++changed;
+    if (edits.empty() && !changed)
         return 0;
     doc.beginTransaction("Relink " + to.stem().string());
     try {
         for (const auto& [id, patch] : edits)
             doc.apply("feature.edit", Json{{"feature", id}, {"data", patch}});
+        if (changed)
+            doc.apply("design.extra", {{"key", "flexible_sources"}, {"value", flexible}});
     } catch (...) {
         doc.abortTransaction();
         throw;
     }
     doc.commitTransaction();
-    return int(edits.size());
+    return int(edits.size()) + changed;
 }
 
 void deleteFromProject(const fs::path& folder, const std::string& name)

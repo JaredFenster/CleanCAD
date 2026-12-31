@@ -117,6 +117,11 @@ jobs:
           test_sketch_solver test_sketch_policy test_sketch_tools sketch_similar_ui sketch_workflow_ui
           slot_snap_ui sketch_support_ui sketch_clipboard_ui sketch_group_drag_ui
           dimension_placement_ui hole_depth_ui tangent_span_ui test_dimension_tangent edge_ui
+      - name: Git projects, imported surfaces and sketch cursor
+        run: >-
+          python scripts/test.py --build-dir build/release --output build/validation/projects --timeout 240 --tests
+          test_git_project test_git_panel git_panel_ui test_solid_loft_knots optimize_surfaces_ui
+          workspace_sketch_cursor_ui reference_repair_ui
       - name: Package and verify portable runtime
         run: python scripts/package_release.py --build build/release --output build/downloads --revision ${{ github.sha }}
       - name: Material API and mesh-cache regressions
@@ -162,6 +167,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v8
         with:
           pattern: desktop-*
@@ -174,3 +181,13 @@ jobs:
           tag="build-${GITHUB_SHA}"
           title="$(git log -1 --format=%s "$GITHUB_SHA")"
           gh release create "$tag" downloads/*.zip downloads/*.json --target "$GITHUB_SHA" --title "CleanCAD - $title" --notes "Tested Windows x64 and Ubuntu 24.04 x64 downloads. Extract the archive and run CleanCAD; Python and runtime libraries are included. See docs/updating.md for verification and recovery." --latest
+      - name: Publish a tagged patch with the same tested downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          tag="v$version"
+          [[ "$(git rev-parse -q --verify "refs/tags/$tag^{commit}" || true)" == "$GITHUB_SHA" ]] || exit 0
+          gh release create "$tag" downloads/*.zip downloads/*.json --verify-tag --target "$GITHUB_SHA" \
+            --title "CleanCAD $version" --notes-file "docs/releases/$version.md" --latest

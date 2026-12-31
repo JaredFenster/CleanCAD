@@ -5068,9 +5068,13 @@ class Design:
         """Relink {old_path: new_path} as one undo step, validating every destination first. Geometry is kept until Update."""
         return self._doc.repair_references(json.dumps({str(a): str(b) for a, b in replacements.items()}))
 
-    def portable_copy(self, folder):
+    def portable_copy(self, folder, *, git_project=False):
         """Write the current design and all dependencies into a new folder, using relative links. Originals stay unchanged.
+        git_project=True creates a Git-ready working folder with a project manifest, parts and assemblies.
+        Git initialization, staging and commits remain explicit.
         Missing/unreadable dependencies and existing destination folders are refused. Returns folder, entry, file count."""
+        if git_project:
+            return json.loads(self._doc.portable_copy(str(folder), git_project=True))
         return json.loads(self._doc.portable_copy(str(folder)))
 
     def update_references(self, ref=None, recurse=True, include_sketches=False):

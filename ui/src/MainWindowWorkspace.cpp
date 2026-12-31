@@ -199,7 +199,11 @@ MainWindow* MainWindow::createPane(MainWindow* host, const QString& mode, QPoint
         host->m_workspaceSplit = new QSplitter(vertical ? Qt::Vertical : Qt::Horizontal, host);
         host->m_workspaceSplit->setObjectName("workspace:splitter");
         host->m_workspaceSplit->setChildrenCollapsible(false);
-        auto* content = host->takeCentralWidget();
+        // Move the live viewport directly to its new parent. takeCentralWidget()
+        // briefly makes it a top-level window. Windows can then keep its screen
+        // position as a child offset, shifting picks even after the split closes.
+        auto* content = host->m_paneContent;
+        content->setParent(host->m_workspaceSplit);
         host->setCentralWidget(host->m_workspaceSplit);
         pane->setParent(host->m_workspaceSplit, Qt::Widget);
         pane->setMinimumSize(300, 240);

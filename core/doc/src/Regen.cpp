@@ -626,7 +626,7 @@ std::optional<DenseKey> denseBasis(const TopoDS_Face& face, int& u, int& v)
     const auto r = [](double x) { return (long long)std::llround(x * 1000); };
     return DenseKey{u, v, r(a.Distance(c)), r(a.Distance(e)), r(a.Distance(f)), r(e.Distance(f))};
 }
-std::string denseSurfaceWarning(const ModelState& before, const ModelState& after)
+std::string denseSurfaceWarning(const ModelState& before, const ModelState& after, const FeatureDef& feature)
 {
     struct Found {
         DenseKey s;
@@ -663,14 +663,21 @@ std::string denseSurfaceWarning(const ModelState& before, const ModelState& afte
             worst = &f;
     if (!worst)
         return {};
-    char text[512];
-    std::snprintf(text, sizeof text,
-                  "%s has a surface of %d control points (%d x %d): every cut, hole and fillet through it, its offsets and its "
-                  "thickened shells will be slow. A surface loft: double-click it on the timeline and press OK (that puts its "
-                  "sections on one knot vector, within 5 microns; d.edit(name, common_knots=True) from a script), or set its "
-                  "Fit Tolerance (Advanced; fit=\"0.05 mm\"). Built from a loft: do that to the loft",
-                  worst->body.c_str(), worst->u * worst->v, worst->u, worst->v);
-    return text;
+    const std::string text = worst->body + " has a surface of " + std::to_string(worst->u * worst->v) +
+        " control points (" + std::to_string(worst->u) + " x " + std::to_string(worst->v) +
+        "). Cuts, fillets and offsets on this surface may be slow. ";
+    if (feature.type == "base_feature")
+        return text + (feature.data.contains("surface_reduction") ?
+            "This base feature was already optimized. Further changes require editing the source model." :
+            "Double-click this base feature on the timeline to check for a safe reduction. Review the result and click OK to apply it.");
+    if (feature.type == "external_design" || feature.type == "derive")
+        return text + "Open the linked part, optimize the source feature, save it and update the assembly references.";
+    const bool surfaceLoft = feature.type == "surface" && feature.data.value("kind", "") == "loft";
+    if ((feature.type == "loft" || surfaceLoft) && !feature.data.value("common_knots", false))
+        return text + "Double-click this loft on the timeline and press OK to try fitting its sections to common knots within 0.005 mm.";
+    if (surfaceLoft && !feature.data.contains("guides") && !feature.data.contains("centerline"))
+        return text + "Edit this loft and review Fit Tolerance under Advanced.";
+    return text + "Review the source curves or simplify the source surface before this operation.";
 }
 
 } // namespace
@@ -1079,7 +1086,7 @@ RegenResultPtr regenerate(const DefinitionPtr& def, uint64_t generation, RegenCa
                 if (rec.ms > 50 && std::getenv("CLEANCAD_TIMING"))
                     spdlog::info("TIMING feature {} ({}): {:.0f} ms", f.name, f.type, rec.ms);
                 if (error.empty() && f.type != "sketch")
-                    if (const std::string heavy = denseSurfaceWarning(*state, *next); !heavy.empty()) {
+                    if (const std::string heavy = denseSurfaceWarning(*state, *next, f); !heavy.empty()) {
                         rec.messages.push_back(heavy);
                         if (rec.status == FeatureRecord::Status::Ok)
                             rec.status = FeatureRecord::Status::Warning;

@@ -36,12 +36,29 @@ template<class Fn> void links(Json& definition, Fn fn)
     for (auto& f : definition["features"]) {
         auto& data = f["data"];
         const auto type = f.value("type", std::string());
-        if ((type == "external_design" || type == "derive") && data.contains("source")) fn(f, data);
+        if ((type == "external_design" || type == "derive") && !data.value("source", std::string()).empty()) fn(f, data);
         if (type == "sketch" && data.contains("from_assembly") && data["from_assembly"].is_object()) fn(f, data["from_assembly"]);
     }
+    // A flexible insert has both the individual part links above and a source assembly used by Update All.
+    auto extras = definition.find("extras");
+    if (extras == definition.end() || !extras->contains("flexible_sources")) return;
+    auto& sources = (*extras)["flexible_sources"];
+    std::set<std::string> active;
+    for (const auto& component : definition["components"]) {
+        const auto it = sources.find(component.at("id").get<std::string>());
+        if (it != sources.end() && it->is_object()) {
+            active.insert(it.key());
+            fn(component, *it);
+        }
+    }
+    // A deleted flexible component can leave a path in extras. Do not publish its former location.
+    for (auto it = sources.begin(); it != sources.end();)
+        if (!active.count(it.key())) it = sources.erase(it);
+        else ++it;
 }
 struct Graph {
     std::map<std::string, Json> files;
+    std::map<std::string, std::string> versions;
     Json rows = Json::array();
     void visit(Json definition, const fs::path& path, int depth)
     {
@@ -55,13 +72,73 @@ struct Graph {
             Json row{{"owner", owner}, {"id", feature["id"]}, {"name", feature.value("name", std::string())},
                      {"path", pathKey(source)}, {"depth", depth}, {"state", exists ? "found" : "missing"}};
             if (exists && !files.count(pathKey(source))) {
-                try { visit(Json::parse(Document::readDesignText(source)), source, depth + 1); }
+                try {
+                    waitForPendingWrite(source);
+                    const auto text = Document::readDesignText(source);
+                    versions[pathKey(source)] = designVersion(text);
+                    visit(Json::parse(text), source, depth + 1);
+                }
                 catch (const std::exception& e) { row["state"] = "unreadable"; row["error"] = e.what(); }
             }
             rows.push_back(std::move(row));
         });
     }
 };
+
+constexpr auto projectFileName = "cleancad.project.json";
+
+void writeText(const fs::path& path, const std::string& text)
+{
+    std::ofstream out(path, std::ios::binary);
+    out << text;
+    out.close();
+    if (!out) throw OpError("Could not write " + path.string());
+}
+}
+
+fs::path gitProjectRoot(const fs::path& file, bool validate)
+{
+    std::error_code ec;
+    for (auto dir = fs::absolute(file).parent_path(); !dir.empty(); dir = dir.parent_path()) {
+        const auto marker = dir / projectFileName;
+        if (fs::is_regular_file(marker, ec)) {
+            if (!validate) return dir;
+            std::ifstream in(marker);
+            const Json manifest = Json::parse(in, nullptr, false);
+            if (!manifest.is_object() || manifest.value("format", "") != "cleancad-git" || manifest.value("version", 0) != 1)
+                throw OpError("Invalid or unsupported CleanCAD project: " + marker.string());
+            return fs::weakly_canonical(dir);
+        }
+        if (dir == dir.root_path()) break;
+    }
+    return {};
+}
+
+void openProjectLinks(Json& definition, const fs::path& owner)
+{
+    if (gitProjectRoot(owner, false).empty()) return;
+    links(definition, [&](const Json&, Json& data) {
+        if (data.contains("relative") && data.at("source") == data["relative"]) {
+            data["source"] = fs::absolute(referenceSourcePath(data, owner)).lexically_normal().generic_string();
+            data.erase("relative");
+        }
+    });
+}
+
+void projectLinks(Json& definition, const fs::path& owner, const fs::path& destination, const fs::path& project)
+{
+    const auto folder = fs::weakly_canonical(fs::absolute(destination).parent_path());
+    links(definition, [&](const Json&, Json& data) {
+        // Resolve against the old location on Save As. Before the first save inserts have absolute sources.
+        const fs::path source = pathKey(referenceSourcePath(data, owner));
+        const auto inside = source.lexically_relative(project);
+        if (inside.empty() || *inside.begin() == ".." || !designFile(source))
+            throw OpError("Linked design outside this Git project: " + source.string() +
+                          ". Copy it into the project and relink it, or save a new Git project copy.");
+        const auto relative = source.lexically_relative(folder).generic_string();
+        data["source"] = relative;
+        data["relative"] = relative;
+    });
 }
 
 std::shared_ptr<const Definition> portableSnapshot(Document& doc)
@@ -142,7 +219,7 @@ int repairReferences(Document& doc, const Json& replacements)
     }, "repair references");
 }
 
-Json portableCopy(const Definition& root, const fs::path& rootPath, const fs::path& folder)
+Json portableCopy(const Definition& root, const fs::path& rootPath, const fs::path& folder, bool gitProject)
 {
     if (folder.empty() || fs::exists(folder)) throw OpError("Choose a new folder for the portable copy (it must not already exist)");
     Graph graph;
@@ -154,18 +231,42 @@ Json portableCopy(const Definition& root, const fs::path& rootPath, const fs::pa
     if (!errors.empty()) throw OpError("Locate these references before making a portable copy:" + errors);
     const std::string rootKey = pathKey(original);
     std::map<std::string, fs::path> names;
-    names[rootKey] = original.filename();
-    size_t n = 0;
-    for (const auto& [file, _] : graph.files)
-        if (file != rootKey) names[file] = fs::path("files") / std::to_string(++n) / fs::path(file).filename();
+    if (gitProject) {
+        std::set<std::string> used;
+        auto assign = [&](const std::string& file) {
+            const bool assembly = graph.files.at(file).value("kind", "part") == "assembly";
+            const fs::path base = fs::path(file).filename().replace_extension(assembly ? ".cca" : ".ccd");
+            const fs::path dir = assembly ? "assemblies" : "parts";
+            auto path = dir / base;
+            for (int n = 2; !used.insert(lower(path.generic_string())).second; ++n)
+                path = dir / (base.stem().string() + "-" + std::to_string(n) + base.extension().string());
+            names[file] = path;
+        };
+        assign(rootKey);
+        for (const auto& [file, _] : graph.files)
+            if (file != rootKey) assign(file);
+    } else {
+        names[rootKey] = original.filename();
+        size_t n = 0;
+        for (const auto& [file, _] : graph.files)
+            if (file != rootKey) names[file] = fs::path("files") / std::to_string(++n) / fs::path(file).filename();
+    }
     // Unique sibling staging directory; the destination appears only after every file is complete.
     const fs::path stage = folder.string() + ".packing-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    fs::create_directories(stage);
+    if (!fs::create_directories(stage)) throw OpError("Could not create a new staging folder");
     try {
         Json manifest{{"format", "cleancad-portable"}, {"version", 1}, {"entry", names[rootKey].generic_string()}, {"files", Json::array()}};
-        std::map<std::string, std::string> oldVersions, newVersions;
+        auto& oldVersions = graph.versions;
+        std::map<std::string, std::string> newVersions;
         std::set<std::string> visiting;
-        for (const auto& [file, _] : graph.files) oldVersions[file] = fileVersion(file);
+        // A sketch can link back to an assembly that inserts this part. An unsaved root edit must
+        // leave that insert stale, even if it matched the previous contents of the root on disk.
+        for (const auto& row : graph.rows)
+            if (row.at("path") == rootKey && fs::is_regular_file(original)) {
+                if (Document::readDefinition(original)->toJson() == graph.files.at(rootKey))
+                    oldVersions[rootKey] = fileVersion(original);
+                break;
+            }
         std::function<void(const std::string&)> write = [&](const std::string& file) {
             if (newVersions.count(file) || !visiting.insert(file).second) return;
             auto& definition = graph.files.at(file);
@@ -180,14 +281,20 @@ Json portableCopy(const Definition& root, const fs::path& rootPath, const fs::pa
                 if (feature.value("type", std::string()) != "sketch") {
                     write(source);
                     // Preserve existing out-of-date/pinned snapshots; only an already-current link gets its copied version.
-                    if (newVersions.count(source) && data.value("version", std::string()) == oldVersions[source])
-                        data["version"] = newVersions[source];
+                    if (newVersions.count(source) && data.contains("version")) {
+                        if (data["version"] == oldVersions[source]) data["version"] = newVersions[source];
+                        if (definition.contains("extras") && definition["extras"].contains("reference_versions")) {
+                            auto& versions = definition["extras"]["reference_versions"];
+                            const auto it = versions.find(feature.at("id").get<std::string>());
+                            if (it != versions.end() && *it == oldVersions[source]) *it = newVersions[source];
+                        }
+                    }
                 }
                 const auto relative = (stage / found->second).lexically_relative(target.parent_path()).generic_string();
                 data["relative"] = relative;
                 data["source"] = relative; // no dependency can silently fall back to an original file on this PC
             });
-            if (!hasLinks && file != rootKey) {
+            if (!gitProject && !hasLinks && file != rootKey) {
                 fs::copy_file(file, target); // leaf parts retain their saved geometry/mesh caches byte for byte
                 newVersions[file] = oldVersions[file];
             } else {
@@ -195,15 +302,19 @@ Json portableCopy(const Definition& root, const fs::path& rootPath, const fs::pa
                 Document::writeDesignText(target, text);
                 newVersions[file] = designVersion(text);
             }
-            manifest["files"].push_back({{"path", names[file].generic_string()}, {"original", file}});
+            if (!gitProject) manifest["files"].push_back({{"path", names[file].generic_string()}, {"original", file}});
             visiting.erase(file);
         };
         write(rootKey);
         for (const auto& [file, _] : graph.files) write(file);
-        std::ofstream out(stage / "manifest.json");
-        out << manifest.dump(2);
-        out.close();
-        if (!out) throw OpError("Could not write the portable copy manifest");
+        if (gitProject) {
+            const Json project{{"format", "cleancad-git"}, {"version", 1}, {"entries", Json::array({names[rootKey].generic_string()})}};
+            writeText(stage / projectFileName, project.dump(2) + "\n");
+            writeText(stage / ".gitignore", ".versions/\n.thumbnails/\n*.ccd.tmp\n*.cca.tmp\n");
+            writeText(stage / ".gitattributes", "*.ccd -text -merge diff=cleancad\n*.cca -text -merge diff=cleancad\n");
+        } else {
+            writeText(stage / "manifest.json", manifest.dump(2));
+        }
         fs::rename(stage, folder);
         return {{"folder", fs::absolute(folder).generic_string()}, {"entry", (fs::absolute(folder) / names[rootKey]).generic_string()},
                 {"files", graph.files.size()}};

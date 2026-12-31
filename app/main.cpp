@@ -584,15 +584,17 @@ int main(int argc, char** argv)
         std::printf("CleanCAD %s\n", CC_APP_VERSION);
         return 0;
     }
-    // Updater workers have no window, graphics initialization, bridge server or recovery session.
-    if (argc == 3 && std::strcmp(argv[1], "--update-worker") == 0) {
+    // Git and update workers run without a window, graphics, bridge or recovery session.
+    const bool gitWorker = argc == 3 && std::strcmp(argv[1], "--git-worker") == 0;
+    if (gitWorker || (argc == 3 && std::strcmp(argv[1], "--update-worker") == 0)) {
         cc::py::startScriptThread();
         int result = 1;
         cc::py::runScriptAndWait([&] {
             if (!cc::py::startPython({argv[0]})) return;
-            const std::string call = std::strcmp(argv[2], "--self-test") == 0 ? "self_test()" :
+            const std::string call = !gitWorker && std::strcmp(argv[2], "--self-test") == 0 ? "self_test()" :
                 "main(" + nlohmann::json(std::string(argv[2])).dump() + ")";
-            result = int(cc::py::evalPythonInt("__import__('cleancad._updater', fromlist=['main'])." + call, 1));
+            const std::string module = gitWorker ? "cleancad._git_panel" : "cleancad._updater";
+            result = int(cc::py::evalPythonInt("__import__('" + module + "', fromlist=['main'])." + call, 1));
         });
         cc::py::stopScriptThread();
         return result;
@@ -1544,7 +1546,16 @@ int main(int argc, char** argv)
             return;
         }
         if (action == "grab") {   // (cc.app.grab_widget: its whole window, as drawn)
-            if (!w->window()->grab().save(QString::fromStdString(button)))
+            auto* top = w->window();
+            auto image = top->grab();
+            // QWidget::grab skips the native 3D windows embedded in review dialogs.
+            if (qobject_cast<QDialog*>(top)) {
+                QPainter painter(&image);
+                for (auto* view : top->findChildren<cc::render::Viewport*>())
+                    if (view->window() == top && view->isVisible())
+                        painter.drawImage(QRect(view->mapTo(top, QPoint()), view->size()), view->grabFramebuffer());
+            }
+            if (!image.save(QString::fromStdString(button)))
                 throw std::runtime_error("could not save '" + button + "'");
             return;
         }

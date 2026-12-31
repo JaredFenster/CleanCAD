@@ -390,6 +390,9 @@ std::shared_ptr<const cc::kernel::ShapeQuery> shapeQueryOf(const cc::doc::Body& 
 NB_MODULE(_cleancad, m)
 {
     m.doc() = "CleanCAD native core";
+    m.def("design_version", [](nb::bytes text) {
+        return cc::doc::designVersion(std::string(static_cast<const char*>(text.data()), text.size()));
+    });
 
     nb::exception<cc::doc::OpError>(m, "OpError", PyExc_ValueError);
 
@@ -1163,11 +1166,11 @@ NB_MODULE(_cleancad, m)
             NoGil unlocked;
             return offMain("validate replacements", [&] { return cc::doc::repairReferences(d, Json::parse(replacements)); });
         })
-        .def("portable_copy", [](Document& d, const std::string& folder) {
+        .def("portable_copy", [](Document& d, const std::string& folder, bool gitProject) {
             NoGil unlocked;
             const auto definition = cc::doc::portableSnapshot(d); const auto path = d.path();
-            return offMain("portable copy", [&] { return cc::doc::portableCopy(*definition, path, folder).dump(); });
-        })
+            return offMain("portable copy", [&] { return cc::doc::portableCopy(*definition, path, folder, gitProject).dump(); });
+        }, nb::arg("folder"), nb::arg("git_project") = false)
         .def("update_references",
              [](Document& d, const std::string& ref, bool recurse, bool includeSketches) {
                  NoGil unlocked;

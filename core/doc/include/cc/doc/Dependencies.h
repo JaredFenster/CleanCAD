@@ -14,5 +14,13 @@ Json findMissingReferences(const Definition& root, const std::filesystem::path& 
 int repairReferences(Document& doc, const Json& replacements);
 // A new, self-contained folder. Existing destinations are refused; originals are never written.
 // All linked designs (including assembly-sketch back references) are included, with relative paths inside the folder.
-Json portableCopy(const Definition& root, const std::filesystem::path& rootPath, const std::filesystem::path& folder);
+// Git projects use the same graph and staging, with a persistent save policy and no machine-specific inventory.
+Json portableCopy(const Definition& root, const std::filesystem::path& rootPath, const std::filesystem::path& folder,
+                  bool gitProject = false);
+std::filesystem::path gitProjectRoot(const std::filesystem::path& file, bool validate = true);
+// Keep absolute targets while editing, so a subsequent Save As cannot reinterpret the old relative links.
+void openProjectLinks(Json& definition, const std::filesystem::path& owner);
+// Normalize links in the serialized copy only. The open document and its undo history stay untouched.
+void projectLinks(Json& definition, const std::filesystem::path& owner, const std::filesystem::path& destination,
+                  const std::filesystem::path& project);
 }

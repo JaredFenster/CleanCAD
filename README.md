@@ -1,4 +1,4 @@
-# CleanCAD 1.1.0
+# CleanCAD 1.1.1
 
 **Parametric CAD for clean, intentional modelling.**
 
@@ -6,7 +6,7 @@ CleanCAD is a native desktop CAD application for Windows and Linux, built for ha
 and AI assistance through MCP. Constrain a sketch, drive a part with parameters, assemble a mechanism, or
 let a connected AI agent work on the same document and feature history.
 
-[Download CleanCAD 1.1.0](https://github.com/JaredFenster/CleanCAD/releases/tag/v1.1.0) | [Release notes](docs/releases/1.1.0.md) | [Build & run](docs/getting-started.md) · [Connect through MCP](docs/mcp.md) ·
+[Download CleanCAD 1.1.1](https://github.com/JaredFenster/CleanCAD/releases/tag/v1.1.1) | [Release notes](docs/releases/1.1.1.md) | [Build & run](docs/getting-started.md) · [Connect through MCP](docs/mcp.md) ·
 [Example model](examples/parametric_mount.py)
 
 <p align="center">
@@ -29,6 +29,7 @@ model editing, independent agent sessions, read-only inspection, images and file
 | **A workflow you can bind** | One searchable keybinding manager for commands, tool options, fields, navigation, joint jogs and context-menu actions. |
 | **AI assistance through MCP** | A connected AI agent can inspect and edit the design in the window, with normal undo and history. |
 | **Mechanical assemblies** | Part references, nested assemblies, joints, limits, locks, motion links, poses and closed-loop solving. |
+| **Projects in Git** | [Save a Git project copy](docs/git-projects.md) with portable part and assembly links. Use **File → Git Project** to compare versions in 3D, check references, stage, commit and sync. |
 | **Live flexible components** | [Joint-driven springs and spline cables](docs/live-deformation.md), plus [fixed-length hanging cables and spring force readouts](docs/physical-deformation.md), updated natively during motion. |
 | **Iterating without rebuilding everything** | Deferred batches, incremental feature reuse, cached tessellation and assembly movement that updates transforms. |
 | **Materials and custom skins** | [Textured finishes, polished metal, curved image decals and paintable body UV templates](docs/appearances-and-skins.md), through the native panels or MCP. |
